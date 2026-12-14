@@ -14,6 +14,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
 AS $$
 BEGIN
     NEW.updated_at = NOW();
@@ -317,6 +319,7 @@ CREATE TABLE IF NOT EXISTS public.orders (
         CHECK (status IN ('pending', 'confirmed', 'rejected', 'ready_for_pickup', 'completed', 'cancelled')),
     pickup_date DATE,
     notes TEXT,
+    inventory_restored BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT orders_buyer_not_farmer CHECK (buyer_id <> farmer_id)
@@ -348,16 +351,29 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+    v_buyer_role TEXT;
     v_listing public.listings%ROWTYPE;
+    v_qty_rounded NUMERIC(12, 2);
     v_remaining NUMERIC(12, 2);
     v_next_status TEXT;
     v_unit_price NUMERIC(12, 2);
     v_total_price NUMERIC(14, 2);
     v_created public.orders%ROWTYPE;
 BEGIN
-    IF p_quantity IS NULL OR p_quantity <= 0 THEN
+    v_qty_rounded := ROUND(COALESCE(p_quantity, 0)::numeric, 2);
+    IF p_quantity IS NULL OR p_quantity <= 0 OR v_qty_rounded <= 0 THEN
         RAISE EXCEPTION 'INVALID_QUANTITY: Requested quantity must be greater than 0.'
             USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT role
+    INTO v_buyer_role
+    FROM public.profiles
+    WHERE id = p_buyer_id;
+
+    IF NOT FOUND OR v_buyer_role NOT IN ('buyer', 'admin') THEN
+        RAISE EXCEPTION 'FORBIDDEN_PARTICIPANT: Only registered buyer accounts can place orders.'
+            USING ERRCODE = '42501';
     END IF;
 
     SELECT *
@@ -376,18 +392,23 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
+    IF v_listing.expiry_date < CURRENT_DATE THEN
+        RAISE EXCEPTION 'LISTING_UNAVAILABLE: This crop listing has passed its expiry date.'
+            USING ERRCODE = 'P0001';
+    END IF;
+
     IF v_listing.farmer_id = p_buyer_id THEN
         RAISE EXCEPTION 'SELF_ORDER_FORBIDDEN: Farmers cannot place purchase orders on their own listings.'
             USING ERRCODE = 'P0001';
     END IF;
 
-    IF p_quantity > v_listing.quantity THEN
+    IF v_qty_rounded > v_listing.quantity THEN
         RAISE EXCEPTION 'INSUFFICIENT_INVENTORY: Requested quantity (%) exceeds available listing quantity (% %).' ,
-            p_quantity, v_listing.quantity, v_listing.unit
+            v_qty_rounded, v_listing.quantity, v_listing.unit
             USING ERRCODE = 'P0001';
     END IF;
 
-    v_remaining := ROUND((v_listing.quantity - p_quantity)::numeric, 2);
+    v_remaining := ROUND((v_listing.quantity - v_qty_rounded)::numeric, 2);
     IF v_remaining <= 0 THEN
         v_remaining := 0;
         v_next_status := 'reserved';
@@ -401,7 +422,7 @@ BEGIN
     WHERE id = p_listing_id;
 
     v_unit_price := v_listing.price_per_unit;
-    v_total_price := ROUND((p_quantity * v_unit_price)::numeric, 2);
+    v_total_price := ROUND((v_qty_rounded * v_unit_price)::numeric, 2);
 
     INSERT INTO public.orders (
         listing_id,
@@ -412,18 +433,20 @@ BEGIN
         total_price,
         status,
         pickup_date,
-        notes
+        notes,
+        inventory_restored
     )
     VALUES (
         p_listing_id,
         p_buyer_id,
         v_listing.farmer_id,
-        ROUND(p_quantity::numeric, 2),
+        v_qty_rounded,
         v_unit_price,
         v_total_price,
         'pending',
         p_pickup_date,
-        p_notes
+        p_notes,
+        FALSE
     )
     RETURNING * INTO v_created;
 
@@ -448,13 +471,30 @@ DECLARE
     v_order public.orders%ROWTYPE;
     v_listing public.listings%ROWTYPE;
     v_updated public.orders%ROWTYPE;
+    v_actor_db_role TEXT;
     v_is_buyer BOOLEAN;
     v_is_farmer BOOLEAN;
     v_is_admin BOOLEAN;
     v_allowed BOOLEAN := FALSE;
+    v_should_restore BOOLEAN := FALSE;
     v_restored NUMERIC(12, 2);
     v_has_other_active BOOLEAN := FALSE;
 BEGIN
+    IF p_new_status NOT IN ('pending', 'confirmed', 'rejected', 'ready_for_pickup', 'completed', 'cancelled') THEN
+        RAISE EXCEPTION 'INVALID_TRANSITION: Unsupported target order status %.', COALESCE(p_new_status, '<null>')
+            USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT role
+    INTO v_actor_db_role
+    FROM public.profiles
+    WHERE id = p_actor_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'FORBIDDEN_PARTICIPANT: Actor profile not found.'
+            USING ERRCODE = '42501';
+    END IF;
+
     SELECT *
     INTO v_order
     FROM public.orders
@@ -468,14 +508,14 @@ BEGIN
 
     v_is_buyer := (v_order.buyer_id = p_actor_id);
     v_is_farmer := (v_order.farmer_id = p_actor_id);
-    v_is_admin := (p_actor_role = 'admin');
+    v_is_admin := (v_actor_db_role = 'admin' AND p_actor_role = 'admin');
 
     IF NOT (v_is_buyer OR v_is_farmer OR v_is_admin) THEN
         RAISE EXCEPTION 'FORBIDDEN_PARTICIPANT: You do not have permission to update this order.'
             USING ERRCODE = '42501';
     END IF;
 
-    IF v_is_buyer AND NOT v_is_admin AND p_new_status <> 'cancelled' THEN
+    IF v_is_buyer AND NOT v_is_admin AND NOT v_is_farmer AND p_new_status <> 'cancelled' THEN
         RAISE EXCEPTION 'BUYER_ONLY_CANCEL: Buyers can only cancel their own orders.'
             USING ERRCODE = '42501';
     END IF;
@@ -502,20 +542,27 @@ BEGIN
     WHERE id = v_order.listing_id
     FOR UPDATE;
 
+    v_should_restore := (
+        v_order.status <> p_new_status
+        AND p_new_status IN ('rejected', 'cancelled')
+        AND v_order.status IN ('pending', 'confirmed', 'ready_for_pickup')
+        AND NOT COALESCE(v_order.inventory_restored, FALSE)
+    );
+
     UPDATE public.orders
     SET status = p_new_status,
-        notes = CASE WHEN p_update_notes THEN p_notes ELSE notes END
+        notes = CASE WHEN p_update_notes THEN p_notes ELSE notes END,
+        inventory_restored = CASE WHEN v_should_restore THEN TRUE ELSE inventory_restored END
     WHERE id = p_order_id
     RETURNING * INTO v_updated;
 
     IF FOUND AND v_listing.id IS NOT NULL AND v_order.status <> p_new_status THEN
-        IF p_new_status IN ('rejected', 'cancelled')
-           AND v_order.status IN ('pending', 'confirmed', 'ready_for_pickup') THEN
+        IF v_should_restore THEN
             v_restored := ROUND((v_listing.quantity + v_order.quantity)::numeric, 2);
             UPDATE public.listings
             SET quantity = v_restored,
                 status = CASE
-                    WHEN status IN ('reserved', 'sold') THEN 'available'
+                    WHEN status IN ('reserved', 'sold') AND v_restored > 0 THEN 'available'
                     ELSE status
                 END
             WHERE id = v_listing.id;
@@ -542,10 +589,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_order_with_inventory(UUID, UUID, NUMERIC, DATE, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.create_order_with_inventory(UUID, UUID, NUMERIC, DATE, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.create_order_with_inventory(UUID, UUID, NUMERIC, DATE, TEXT) TO service_role;
 
-REVOKE ALL ON FUNCTION public.transition_order_with_inventory(UUID, UUID, TEXT, TEXT, TEXT, BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.transition_order_with_inventory(UUID, UUID, TEXT, TEXT, TEXT, BOOLEAN) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.transition_order_with_inventory(UUID, UUID, TEXT, TEXT, TEXT, BOOLEAN) TO service_role;
 
 -- -----------------------------------------------------------------------------
@@ -604,7 +651,8 @@ CREATE POLICY "Farmers can delete own listings"
     TO authenticated
     USING (auth.uid() = farmer_id);
 
--- Orders: visible to the buyer or farmer involved
+-- Orders: participants can view their own orders via RLS; all writes go through
+-- atomic FastAPI / service_role RPCs (no direct client INSERT/UPDATE bypass).
 DROP POLICY IF EXISTS "Participants can view their orders" ON public.orders;
 CREATE POLICY "Participants can view their orders"
     ON public.orders FOR SELECT
@@ -612,14 +660,69 @@ CREATE POLICY "Participants can view their orders"
     USING (auth.uid() = buyer_id OR auth.uid() = farmer_id);
 
 DROP POLICY IF EXISTS "Buyers can create orders" ON public.orders;
-CREATE POLICY "Buyers can create orders"
-    ON public.orders FOR INSERT
-    TO authenticated
-    WITH CHECK (auth.uid() = buyer_id);
-
 DROP POLICY IF EXISTS "Participants can update their orders" ON public.orders;
-CREATE POLICY "Participants can update their orders"
-    ON public.orders FOR UPDATE
+
+REVOKE INSERT, UPDATE, DELETE ON TABLE public.orders FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.orders TO authenticated;
+GRANT ALL ON TABLE public.orders TO service_role;
+
+-- Notifications table (strict owner isolation)
+CREATE TABLE IF NOT EXISTS public.notifications (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    recipient_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    title TEXT NOT NULL CHECK (char_length(trim(title)) >= 1 AND char_length(title) <= 180),
+    message TEXT NOT NULL CHECK (char_length(trim(message)) >= 1 AND char_length(message) <= 1000),
+    type TEXT NOT NULL CHECK (
+        type IN (
+            'order_placed',
+            'order_received',
+            'order_confirmed',
+            'order_rejected',
+            'order_ready_for_pickup',
+            'order_completed',
+            'order_cancelled',
+            'listing_low_stock',
+            'listing_reserved',
+            'listing_expired',
+            'listing_match_available'
+        )
+    ),
+    related_entity_type TEXT CHECK (related_entity_type IN ('order', 'listing', 'match')),
+    related_entity_id UUID,
+    action_url TEXT,
+    dedupe_key TEXT UNIQUE,
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+    read_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread_created
+    ON public.notifications(recipient_id, is_read, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
+    ON public.notifications(recipient_id, created_at DESC);
+
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.notifications FROM PUBLIC, anon;
+GRANT SELECT, UPDATE, DELETE ON TABLE public.notifications TO authenticated;
+GRANT ALL ON TABLE public.notifications TO service_role;
+
+DROP POLICY IF EXISTS "Users can view own notifications" ON public.notifications;
+CREATE POLICY "Users can view own notifications"
+    ON public.notifications FOR SELECT
     TO authenticated
-    USING (auth.uid() = buyer_id OR auth.uid() = farmer_id)
-    WITH CHECK (auth.uid() = buyer_id OR auth.uid() = farmer_id);
+    USING (auth.uid() = recipient_id);
+
+DROP POLICY IF EXISTS "Users can update own notifications" ON public.notifications;
+CREATE POLICY "Users can update own notifications"
+    ON public.notifications FOR UPDATE
+    TO authenticated
+    USING (auth.uid() = recipient_id)
+    WITH CHECK (auth.uid() = recipient_id);
+
+DROP POLICY IF EXISTS "Users can delete own notifications" ON public.notifications;
+CREATE POLICY "Users can delete own notifications"
+    ON public.notifications FOR DELETE
+    TO authenticated
+    USING (auth.uid() = recipient_id);

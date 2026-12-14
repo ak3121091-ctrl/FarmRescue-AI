@@ -6,6 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from supabase import Client
 
 from app.core.auth import AuthenticatedUser, get_optional_current_user
+from app.core.cache import PublicTTLCache, get_public_cache
+from app.core.config import Settings, get_settings
+from app.core.security import rate_limit_matching
 from app.core.supabase import (
     extract_rows,
     get_db,
@@ -52,12 +55,15 @@ def _merge_buyer_profile(
 @router.post(
     "/recommend",
     response_model=MatchingResponse,
+    dependencies=[Depends(rate_limit_matching)],
     summary="Recommend suitable buyers or surplus crop listings",
 )
 def recommend_matches(
     payload: MatchingRequest,
     current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
     db: Client = Depends(get_db),
+    cache: PublicTTLCache = Depends(get_public_cache),
+    settings: Settings = Depends(get_settings),
 ) -> MatchingResponse:
     """Score and rank compatible listings or buyers using a transparent rule-based engine.
 
@@ -124,8 +130,12 @@ def recommend_matches(
         try:
             buyers_res = (
                 db.table("profiles")
-                .select("*")
+                .select(
+                    "id,full_name,organization_name,buyer_type,location,latitude,"
+                    "longitude,preferred_crops,typical_order_quantity,preferred_unit,max_price_per_unit"
+                )
                 .eq("role", "buyer")
+                .limit(200)
                 .execute()
             )
         except Exception as exc:
@@ -183,17 +193,36 @@ def recommend_matches(
             detail="Provide 'buyer_id' or 'buyer_preferences' when mode is 'listings_for_buyer'.",
         )
 
-    try:
-        listings_res = (
-            db.table("listings")
-            .select("*")
-            .eq("status", "available")
-            .execute()
-        )
-    except Exception as exc:
-        raise translate_postgrest_error(exc, context="available listings lookup") from exc
+    cached_listings = (
+        cache.get("public_listings:matching_candidates")
+        if settings.public_cache_ttl_seconds > 0
+        else None
+    )
+    if cached_listings is not None:
+        listings = cached_listings
+    else:
+        try:
+            listings_res = (
+                db.table("listings")
+                .select(
+                    "id,farmer_id,crop_name,quantity,unit,price_per_unit,location,"
+                    "latitude,longitude,harvest_date,expiry_date,freshness_window_days,status"
+                )
+                .eq("status", "available")
+                .order("expiry_date", desc=False)
+                .limit(250)
+                .execute()
+            )
+        except Exception as exc:
+            raise translate_postgrest_error(exc, context="available listings lookup") from exc
 
-    listings = extract_rows(listings_res)
+        listings = extract_rows(listings_res)
+        if settings.public_cache_ttl_seconds > 0:
+            cache.set(
+                "public_listings:matching_candidates",
+                listings,
+                settings.public_cache_ttl_seconds,
+            )
     return rank_listings_for_buyer(
         listings=listings,
         buyer=buyer_prefs,

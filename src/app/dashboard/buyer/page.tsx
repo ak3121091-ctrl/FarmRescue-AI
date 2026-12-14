@@ -29,6 +29,7 @@ import {
 import { ProfileEditor } from "@/components/dashboard/ProfileEditor";
 import { StatCard } from "@/components/dashboard/StatCard";
 import { useAuth } from "@/components/providers/AuthProvider";
+import { useNotifications } from "@/components/providers/NotificationProvider";
 import { BackendStatusBadge } from "@/components/ui/BackendStatusBadge";
 import {
   EmptyState,
@@ -69,6 +70,7 @@ function BuyerDashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { user, profile, signOut } = useAuth();
+  const { refreshNotifications } = useNotifications();
 
   const tabParam = searchParams.get("tab") as BuyerTab | null;
   const deepLinkedListingId = searchParams.get("listingId");
@@ -158,6 +160,7 @@ function BuyerDashboardContent() {
       setOrders(ordersRes.items);
       setOrderedListingsMap(extraMap);
       setSessionExpired(false);
+      void refreshNotifications();
     } catch (err) {
       if (isUnauthorizedApiError(err)) {
         setSessionExpired(true);
@@ -167,7 +170,7 @@ function BuyerDashboardContent() {
       setIsLoadingData(false);
       setIsRefreshing(false);
     }
-  }, [hydrateMissingOrderListings, user]);
+  }, [hydrateMissingOrderListings, refreshNotifications, user]);
 
   useEffect(() => {
     if (!user) return;

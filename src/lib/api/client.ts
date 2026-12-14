@@ -145,18 +145,43 @@ export async function apiRequest<TResponse, TBody = unknown>(
 
   const targetUrl = buildUrl(path, params);
 
+  const timeoutController = new AbortController();
+  const timeoutId =
+    typeof window !== "undefined"
+      ? window.setTimeout(() => timeoutController.abort("timeout"), 15_000)
+      : null;
+
+  const onCallerAbort = () => timeoutController.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
   let response: Response;
   try {
     response = await fetch(targetUrl, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal,
+      signal: timeoutController.signal,
       cache: "no-store",
     });
   } catch (err) {
+    if (signal?.aborted) {
+      throw err instanceof DOMException
+        ? err
+        : new DOMException("The operation was aborted.", "AbortError");
+    }
     if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
+      throw new ApiClientError({
+        message: "The request timed out. Please check your connection and try again.",
+        status: 408,
+        code: "request_timeout",
+        isNetworkError: true,
+      });
     }
     throw new ApiClientError({
       message: `Unable to reach FarmRescue API at ${getApiBaseUrl()}. Make sure the FastAPI server is running.`,
@@ -164,6 +189,9 @@ export async function apiRequest<TResponse, TBody = unknown>(
       code: "network_error",
       isNetworkError: true,
     });
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+    if (signal) signal.removeEventListener("abort", onCallerAbort);
   }
 
   const contentType = response.headers.get("content-type") ?? "";
@@ -207,6 +235,9 @@ export function getReadableApiError(
   fallback = "Something went wrong while communicating with the server.",
 ): string {
   if (error instanceof ApiClientError) {
+    if (error.status === 429) {
+      return "Too many requests in a short window. Please wait a moment and try again.";
+    }
     return error.detail;
   }
   if (error instanceof Error && error.message.trim()) {

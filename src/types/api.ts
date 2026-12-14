@@ -294,3 +294,51 @@ export interface FastAPIErrorBody {
   error?: string;
   detail?: string | ValidationErrorItem[];
 }
+
+export type NotificationType =
+  | "order_placed"
+  | "order_received"
+  | "order_confirmed"
+  | "order_rejected"
+  | "order_ready_for_pickup"
+  | "order_completed"
+  | "order_cancelled"
+  | "listing_low_stock"
+  | "listing_reserved"
+  | "listing_expired"
+  | "listing_match_available";
+
+export interface NotificationItem {
+  id: string;
+  recipient_id: string;
+  title: string;
+  message: string;
+  type: NotificationType;
+  related_entity_type: string | null;
+  related_entity_id: string | null;
+  action_url: string | null;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string | null;
+}
+
+export interface NotificationQueryParams {
+  unread_only?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface NotificationListResponse {
+  items: NotificationItem[];
+  count: number;
+  unread_count: number;
+}
+
+export interface MarkAllReadResponse {
+  updated_count: number;
+}
+
+export interface DeleteNotificationResponse {
+  deleted: boolean;
+  id: string;
+}

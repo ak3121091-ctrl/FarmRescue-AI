@@ -3,6 +3,7 @@ import type {
   AIChatRequest,
   AIChatResponse,
   DeleteListingResponse,
+  DeleteNotificationResponse,
   GenerateDescriptionRequest,
   GenerateDescriptionResponse,
   HealthResponse,
@@ -11,8 +12,12 @@ import type {
   ListingListResponse,
   ListingQueryParams,
   ListingUpdatePayload,
+  MarkAllReadResponse,
   MatchingRequest,
   MatchingResponse,
+  NotificationItem,
+  NotificationListResponse,
+  NotificationQueryParams,
   Order,
   OrderCreatePayload,
   OrderListResponse,
@@ -124,4 +129,35 @@ export const aiApi = {
       body: payload,
       auth: "optional",
     }),
+};
+
+export const notificationsApi = {
+  list: (params?: NotificationQueryParams, signal?: AbortSignal) =>
+    apiRequest<NotificationListResponse>("/api/notifications", {
+      method: "GET",
+      params: params as Record<string, string | number | boolean | undefined>,
+      auth: "required",
+      signal,
+    }),
+
+  markRead: (notificationId: string) =>
+    apiRequest<NotificationItem>(`/api/notifications/${notificationId}/read`, {
+      method: "PATCH",
+      auth: "required",
+    }),
+
+  markAllRead: () =>
+    apiRequest<MarkAllReadResponse>("/api/notifications/read-all", {
+      method: "PATCH",
+      auth: "required",
+    }),
+
+  remove: (notificationId: string) =>
+    apiRequest<DeleteNotificationResponse>(
+      `/api/notifications/${notificationId}`,
+      {
+        method: "DELETE",
+        auth: "required",
+      },
+    ),
 };

@@ -11,6 +11,7 @@ from supabase import Client
 
 from app.core.auth import get_optional_bearer_credentials, verify_optional_credentials
 from app.core.config import Settings, get_settings
+from app.core.security import rate_limit_ai
 from app.core.supabase import extract_rows, get_optional_db
 from app.models.user import UserRole
 from app.services.ai_service import (
@@ -30,6 +31,7 @@ router = APIRouter(prefix="/ai", tags=["AI Assistant"])
 @router.post(
     "/generate-description",
     response_model=GenerateDescriptionResponse,
+    dependencies=[Depends(rate_limit_ai)],
     summary="Generate a clear crop listing description",
 )
 async def generate_description_endpoint(
@@ -43,6 +45,7 @@ async def generate_description_endpoint(
 @router.post(
     "/chat",
     response_model=AIChatResponse,
+    dependencies=[Depends(rate_limit_ai)],
     summary="Ask questions about crop listings and FarmRescue AI",
 )
 async def ai_chat_endpoint(

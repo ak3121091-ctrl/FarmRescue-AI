@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/FeedbackBanner";
 import { ModalDialog } from "@/components/ui/ModalDialog";
 import { OrderStatusBadge } from "@/components/ui/StatusBadge";
+import { useDebounce } from "@/hooks/useDebounce";
 import { getReadableApiError } from "@/lib/api/client";
 import { ordersApi } from "@/lib/api/endpoints";
 import {
@@ -108,6 +109,7 @@ export function FarmerOrdersPanel({
 }: FarmerOrdersPanelProps) {
   const [statusFilter, setStatusFilter] = useState<"all" | OrderStatus>("all");
   const [searchText, setSearchText] = useState("");
+  const debouncedSearchText = useDebounce(searchText, 200);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [statusNote, setStatusNote] = useState("");
   const [updatingStatus, setUpdatingStatus] = useState<OrderStatus | null>(null);
@@ -131,7 +133,7 @@ export function FarmerOrdersPanel({
   }, [orders]);
 
   const filtered = useMemo(() => {
-    const query = searchText.trim().toLowerCase();
+    const query = debouncedSearchText.trim().toLowerCase();
     return orders.filter((order) => {
       if (statusFilter !== "all" && order.status !== statusFilter) {
         return false;
@@ -144,7 +146,7 @@ export function FarmerOrdersPanel({
         (order.notes?.toLowerCase().includes(query) ?? false)
       );
     });
-  }, [listingsById, orders, searchText, statusFilter]);
+  }, [debouncedSearchText, listingsById, orders, statusFilter]);
 
   const openOrderModal = (order: Order) => {
     setSelectedOrder(order);
@@ -216,7 +218,7 @@ export function FarmerOrdersPanel({
 
       {/* Search Bar */}
       <search className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-950/10 bg-white p-4 shadow-sm">
-        <div className="relative min-w-[220px] flex-1">
+        <div className="relative min-w-0 w-full sm:min-w-[220px] sm:flex-1">
           <Search
             className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400"
             aria-hidden="true"

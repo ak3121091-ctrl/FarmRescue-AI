@@ -1,14 +1,36 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import { Sprout } from "lucide-react";
 import { Navbar } from "@/components/layout/Navbar";
 import { AuthProvider } from "@/components/providers/AuthProvider";
+import { NotificationProvider } from "@/components/providers/NotificationProvider";
 import "./globals.css";
 
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#047857",
+};
+
 export const metadata: Metadata = {
-  title: "FarmRescue AI — Surplus Agricultural Marketplace",
+  title: {
+    default: "FarmRescue AI — Surplus Agricultural Marketplace",
+    template: "%s | FarmRescue AI",
+  },
   description:
-    "Connect farmers with surplus harvest directly to nearby restaurants, retailers, wholesalers, and food processors with transparent matching.",
+    "Connect farmers with surplus harvest directly to nearby restaurants, retailers, wholesalers, and food processors with transparent AI matching.",
+  openGraph: {
+    type: "website",
+    title: "FarmRescue AI — Surplus Agricultural Marketplace",
+    description:
+      "Rescue perishable farm surplus before harvest waste through transparent 35/30/20/15 matching.",
+    siteName: "FarmRescue AI",
+  },
+  robots: {
+    index: true,
+    follow: true,
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -22,11 +44,12 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           Skip to main content
         </a>
         <AuthProvider>
-          <Navbar />
-          <main id="main-content" tabIndex={-1} className="flex-1 outline-none">
-            {children}
-          </main>
-          <footer className="border-t border-emerald-950/10 bg-white py-12">
+          <NotificationProvider>
+            <Navbar />
+            <main id="main-content" tabIndex={-1} className="flex-1 outline-none">
+              {children}
+            </main>
+            <footer className="border-t border-emerald-950/10 bg-white pt-12 pb-[max(3rem,env(safe-area-inset-bottom))]">
             <div className="mx-auto max-w-7xl px-4 sm:px-6">
               <div className="grid gap-8 md:grid-cols-12">
                 <div className="md:col-span-5">
@@ -122,6 +145,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               </div>
             </div>
           </footer>
+          </NotificationProvider>
         </AuthProvider>
       </body>
     </html>

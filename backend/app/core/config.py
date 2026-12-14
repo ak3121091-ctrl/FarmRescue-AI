@@ -63,6 +63,13 @@ class Settings(BaseSettings):
             "http://127.0.0.1:3000",
         ]
     )
+    # Reverse proxy CIDRs permitted to supply X-Forwarded-For for rate limiting
+    trusted_proxy_cidrs: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "127.0.0.1/32",
+            "::1/128",
+        ]
+    )
 
     # Supabase configuration (stored as SecretStr for keys so they never leak in logs/repr)
     supabase_url: str | None = None
@@ -75,6 +82,17 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     )
     gemini_model: str = "gemini-4-hydrogen"
+    gemini_max_concurrency: int = 8
+
+    # Security, rate limiting, and scalability tuning
+    max_request_body_bytes: int = 1_048_576
+    rate_limit_enabled: bool = True
+    rate_limit_default_per_minute: int = 120
+    rate_limit_write_per_minute: int = 40
+    rate_limit_ai_per_minute: int = 20
+    rate_limit_matching_per_minute: int = 45
+    public_cache_ttl_seconds: float = 5.0
+    anyio_thread_pool_tokens: int = 120
 
     @classmethod
     def settings_customise_sources(
@@ -114,18 +132,32 @@ class Settings(BaseSettings):
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
         """Accept either a JSON array or a comma-separated list of origins."""
+        return cls._parse_string_list(
+            value,
+            default=["http://localhost:3000", "http://127.0.0.1:3000"],
+        )
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def parse_trusted_proxy_cidrs(cls, value: object) -> list[str]:
+        """Accept either a JSON array or comma-separated list of trusted proxy CIDRs."""
+        return cls._parse_string_list(value, default=["127.0.0.1/32", "::1/128"])
+
+    @staticmethod
+    def _parse_string_list(value: object, *, default: list[str]) -> list[str]:
+        """Parse comma-separated or JSON array strings uniformly."""
         if value is None or value == "":
-            return ["http://localhost:3000", "http://127.0.0.1:3000"]
+            return list(default)
         if isinstance(value, str):
             stripped = value.strip()
             if stripped.startswith("["):
                 parsed = json.loads(stripped)
                 if isinstance(parsed, list):
                     return [str(item).strip() for item in parsed if str(item).strip()]
-            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
-        return ["http://localhost:3000"]
+        return list(default)
 
     @property
     def allowed_origins(self) -> list[str]:

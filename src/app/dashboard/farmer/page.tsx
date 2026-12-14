@@ -29,6 +29,7 @@ import { FarmerMatchingPanel } from "@/components/farmer/FarmerMatchingPanel";
 import { FarmerOrdersPanel } from "@/components/farmer/FarmerOrdersPanel";
 import { ListingForm } from "@/components/farmer/ListingForm";
 import { useAuth } from "@/components/providers/AuthProvider";
+import { useNotifications } from "@/components/providers/NotificationProvider";
 import { BackendStatusBadge } from "@/components/ui/BackendStatusBadge";
 import {
   EmptyState,
@@ -75,6 +76,7 @@ function FarmerDashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { user, profile, signOut } = useAuth();
+  const { refreshNotifications } = useNotifications();
 
   const tabParam = searchParams.get("tab") as FarmerTab | null;
   const activeTab: FarmerTab =
@@ -120,6 +122,7 @@ function FarmerDashboardContent() {
       setListings(listingsRes.items);
       setOrders(ordersRes.items);
       setSessionExpired(false);
+      void refreshNotifications();
     } catch (err) {
       if (isUnauthorizedApiError(err)) {
         setSessionExpired(true);
@@ -129,7 +132,7 @@ function FarmerDashboardContent() {
       setIsLoadingData(false);
       setIsRefreshing(false);
     }
-  }, [user]);
+  }, [refreshNotifications, user]);
 
   useEffect(() => {
     if (!user) return;

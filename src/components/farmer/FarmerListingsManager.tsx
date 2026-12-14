@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useDebounce } from "@/hooks/useDebounce";
 import {
   Calendar,
   Edit3,
@@ -67,6 +68,7 @@ export function FarmerListingsManager({
   onSessionExpired,
 }: FarmerListingsManagerProps) {
   const [searchText, setSearchText] = useState("");
+  const debouncedSearch = useDebounce(searchText, 200);
   const [statusFilter, setStatusFilter] = useState<"all" | ListingStatus>("all");
   const [sortBy, setSortBy] = useState<SortOption>("expiring_soon");
 
@@ -94,7 +96,7 @@ export function FarmerListingsManager({
   }, [listings]);
 
   const filtered = useMemo(() => {
-    const query = searchText.trim().toLowerCase();
+    const query = debouncedSearch.trim().toLowerCase();
     const list = listings.filter((item) => {
       if (statusFilter !== "all" && item.status !== statusFilter) {
         return false;
@@ -123,7 +125,7 @@ export function FarmerListingsManager({
     });
 
     return list;
-  }, [listings, searchText, sortBy, statusFilter]);
+  }, [listings, debouncedSearch, sortBy, statusFilter]);
 
   const handleQuickStatusChange = async (
     listing: Listing,
@@ -212,7 +214,7 @@ export function FarmerListingsManager({
       {/* Filter, Sort & Search Bar */}
       <search className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-950/10 bg-white p-4 shadow-sm">
         <div className="flex flex-1 flex-wrap items-center gap-3">
-          <div className="relative min-w-[220px] flex-1">
+          <div className="relative min-w-0 w-full sm:min-w-[220px] sm:flex-1">
             <Search
               className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"

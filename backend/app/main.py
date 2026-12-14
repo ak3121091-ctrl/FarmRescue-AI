@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
+from typing import AsyncIterator
 
+import anyio
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import ai, health, listings, matching, orders
-from app.core.config import get_settings
+from app.api.routes import ai, health, listings, matching, notifications, orders
+from app.core.config import Settings, get_settings
+from app.core.security import RequestBodyLimitMiddleware, SecurityHeadersMiddleware
 from app.core.supabase import DatabaseOperationError, SupabaseConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -26,9 +30,22 @@ def _configure_logging(debug: bool) -> None:
     logging.getLogger("app").setLevel(logging.DEBUG if debug else logging.INFO)
 
 
-def create_app() -> FastAPI:
-    """Create and configure the FastAPI application instance."""
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Tune AnyIO worker threadpool capacity for high-concurrency sync Supabase calls."""
+    _ = app
     settings = get_settings()
+    try:
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = max(40, settings.anyio_thread_pool_tokens)
+    except Exception:
+        logger.debug("Could not adjust AnyIO threadpool tokens during lifespan.")
+    yield
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    settings = settings or get_settings()
     _configure_logging(settings.debug)
 
     application = FastAPI(
@@ -40,9 +57,15 @@ def create_app() -> FastAPI:
         ),
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=_lifespan,
     )
 
-    # Enable CORS for the Next.js frontend
+    # Request size limit, HTTP security headers, and CORS
+    application.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_bytes=settings.max_request_body_bytes,
+    )
+    application.add_middleware(SecurityHeadersMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
@@ -97,6 +120,7 @@ def create_app() -> FastAPI:
     application.include_router(listings.router, prefix=api_prefix)
     application.include_router(matching.router, prefix=api_prefix)
     application.include_router(orders.router, prefix=api_prefix)
+    application.include_router(notifications.router, prefix=api_prefix)
     application.include_router(ai.router, prefix=api_prefix)
 
     @application.get("/", include_in_schema=False)
@@ -104,6 +128,7 @@ def create_app() -> FastAPI:
         return {
             "service": settings.app_name,
             "health": f"{api_prefix}/health",
+            "ready": f"{api_prefix}/ready",
             "docs": "/docs",
         }
 

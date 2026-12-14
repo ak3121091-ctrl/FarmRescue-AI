@@ -14,6 +14,7 @@ import {
   Sprout,
 } from "lucide-react";
 import { useAuth } from "@/components/providers/AuthProvider";
+import { useDebounce } from "@/hooks/useDebounce";
 import { ListingStatusBadge, UrgencyBadge } from "@/components/ui/StatusBadge";
 import { getReadableApiError } from "@/lib/api/client";
 import { listingsApi } from "@/lib/api/endpoints";
@@ -31,6 +32,7 @@ export function LiveMarketplacePreview() {
   const [isLoading, setIsLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const debouncedSearchQuery = useDebounce(searchQuery, 200);
   const [urgencyOnly, setUrgencyOnly] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
@@ -94,7 +96,7 @@ export function LiveMarketplacePreview() {
   );
 
   const filteredAll = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     return listings.filter((item) => {
       if (urgencyOnly) {
         const days = getDaysUntilExpiry(item.expiry_date);
@@ -107,7 +109,7 @@ export function LiveMarketplacePreview() {
         item.description.toLowerCase().includes(q)
       );
     });
-  }, [listings, searchQuery, urgencyOnly]);
+  }, [debouncedSearchQuery, listings, urgencyOnly]);
 
   const filtered = useMemo(
     () => (showAll ? filteredAll : filteredAll.slice(0, 6)),
@@ -181,7 +183,7 @@ export function LiveMarketplacePreview() {
 
         {/* Filter bar */}
         <search className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-950/10 bg-[#fafaf7] p-3.5">
-          <div className="relative min-w-[230px] flex-1">
+          <div className="relative min-w-0 w-full sm:min-w-[230px] sm:flex-1">
             <Search
               className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"

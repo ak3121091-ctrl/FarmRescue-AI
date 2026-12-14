@@ -6,10 +6,13 @@ from datetime import timedelta
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from supabase import Client
 
 from app.core.auth import AuthenticatedUser, get_optional_current_user, require_farmer
+from app.core.cache import PublicTTLCache, get_public_cache
+from app.core.config import Settings, get_settings
+from app.core.security import rate_limit_read, rate_limit_write
 from app.core.supabase import (
     extract_rows,
     get_db,
@@ -24,6 +27,11 @@ from app.models.listing import (
     ListingUpdate,
 )
 from app.models.user import UserRole
+from app.services.notification_service import (
+    emit_notification_safe,
+    notify_matching_buyers_for_listing,
+)
+from app.models.notification import NotificationType
 from app.utils.helpers import parse_iso_date
 
 logger = logging.getLogger(__name__)
@@ -35,12 +43,15 @@ router = APIRouter(prefix="/listings", tags=["Listings"])
     "",
     response_model=ListingResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_write)],
     summary="Create a crop listing",
 )
 def create_listing(
     payload: ListingCreate,
+    background_tasks: BackgroundTasks,
     current_farmer: AuthenticatedUser = Depends(require_farmer),
     db: Client = Depends(get_db),
+    cache: PublicTTLCache = Depends(get_public_cache),
 ) -> ListingResponse:
     """Create a new surplus crop listing for the authenticated farmer."""
     if payload.farmer_id != current_farmer.id:
@@ -60,12 +71,18 @@ def create_listing(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Supabase did not return the created listing.",
         )
-    return ListingResponse.model_validate(rows[0])
+
+    cache.invalidate_prefix("public_listings")
+    created_row = rows[0]
+    if created_row.get("status") == ListingStatus.AVAILABLE.value:
+        background_tasks.add_task(notify_matching_buyers_for_listing, db, created_row)
+    return ListingResponse.model_validate(created_row)
 
 
 @router.get(
     "",
     response_model=ListingListResponse,
+    dependencies=[Depends(rate_limit_read)],
     summary="Retrieve crop listings",
 )
 def list_listings(
@@ -79,6 +96,8 @@ def list_listings(
     offset: int = Query(default=0, ge=0),
     current_user: AuthenticatedUser | None = Depends(get_optional_current_user),
     db: Client = Depends(get_db),
+    cache: PublicTTLCache = Depends(get_public_cache),
+    settings: Settings = Depends(get_settings),
 ) -> ListingListResponse:
     """Retrieve crop listings; public access is scoped to available listings."""
     effective_status = listing_status
@@ -108,6 +127,22 @@ def list_listings(
         if not is_owner_query and not is_admin:
             effective_status = ListingStatus.AVAILABLE
 
+    # Cache ONLY public, non-user-scoped available listing reads briefly for 1000-user read scale
+    is_public_cacheable = (
+        effective_status == ListingStatus.AVAILABLE
+        and scoped_farmer_id is None
+        and settings.public_cache_ttl_seconds > 0
+    )
+    cache_key = (
+        f"public_listings:list:{crop_name or ''}:{location or ''}:"
+        f"{max_price if max_price is not None else ''}:{min_quantity if min_quantity is not None else ''}:"
+        f"{limit}:{offset}"
+    )
+    if is_public_cacheable:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return ListingListResponse.model_validate(cached)
+
     try:
         query = db.table("listings").select("*")
 
@@ -135,7 +170,10 @@ def list_listings(
 
     rows = extract_rows(response)
     items = [ListingResponse.model_validate(row) for row in rows]
-    return ListingListResponse(items=items, count=len(items))
+    result = ListingListResponse(items=items, count=len(items))
+    if is_public_cacheable:
+        cache.set(cache_key, result.model_dump(mode="json"), settings.public_cache_ttl_seconds)
+    return result
 
 
 @router.get(
@@ -187,6 +225,7 @@ def get_listing(
 @router.put(
     "/{listing_id}",
     response_model=ListingResponse,
+    dependencies=[Depends(rate_limit_write)],
     summary="Update a crop listing",
 )
 def update_listing(
@@ -194,6 +233,7 @@ def update_listing(
     payload: ListingUpdate,
     current_farmer: AuthenticatedUser = Depends(require_farmer),
     db: Client = Depends(get_db),
+    cache: PublicTTLCache = Depends(get_public_cache),
 ) -> ListingResponse:
     """Update fields on an existing crop listing owned by the authenticated farmer."""
     try:
@@ -259,6 +299,24 @@ def update_listing(
     if "status" in update_data and isinstance(update_data["status"], ListingStatus):
         update_data["status"] = update_data["status"].value
 
+    # Prevent reopening sold/depleted listings without positive inventory
+    target_status = str(update_data.get("status", existing.get("status")))
+    effective_qty = float(update_data.get("quantity", existing.get("quantity", 0)))
+    if target_status == ListingStatus.AVAILABLE.value and effective_qty <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="An available listing must have quantity greater than 0.",
+        )
+    if (
+        existing.get("status") == ListingStatus.SOLD.value
+        and target_status == ListingStatus.AVAILABLE.value
+        and float(update_data.get("quantity", 0)) <= 0
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sold listings cannot be reopened without adding new positive inventory.",
+        )
+
     try:
         response = (
             db.table("listings")
@@ -275,18 +333,37 @@ def update_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Listing '{listing_id}' not found.",
         )
-    return ListingResponse.model_validate(rows[0])
+    cache.invalidate_prefix("public_listings")
+    updated = rows[0]
+    if (
+        existing.get("status") != ListingStatus.EXPIRED.value
+        and updated.get("status") == ListingStatus.EXPIRED.value
+    ):
+        emit_notification_safe(
+            db,
+            recipient_id=str(current_farmer.id),
+            title="Listing marked expired",
+            message=f"Your listing for {updated.get('crop_name')} is now marked expired.",
+            notification_type=NotificationType.LISTING_EXPIRED,
+            related_entity_type="listing",
+            related_entity_id=str(listing_id),
+            action_url="/dashboard/farmer?tab=listings",
+            dedupe_key=f"listing:{listing_id}:expired:{current_farmer.id}",
+        )
+    return ListingResponse.model_validate(updated)
 
 
 @router.delete(
     "/{listing_id}",
     response_model=DeleteListingResponse,
+    dependencies=[Depends(rate_limit_write)],
     summary="Delete a crop listing",
 )
 def delete_listing(
     listing_id: UUID,
     current_farmer: AuthenticatedUser = Depends(require_farmer),
     db: Client = Depends(get_db),
+    cache: PublicTTLCache = Depends(get_public_cache),
 ) -> DeleteListingResponse:
     """Delete a crop listing owned by the authenticated farmer."""
     try:
@@ -329,4 +406,5 @@ def delete_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Listing '{listing_id}' not found.",
         )
+    cache.invalidate_prefix("public_listings")
     return DeleteListingResponse(id=listing_id)

@@ -161,7 +161,7 @@ export function BuyerMarketplacePanel({
               min={0}
               value={maxPrice}
               onChange={(e) => setMaxPrice(e.target.value)}
-              placeholder="Max $/unit"
+              placeholder="Max ₹/unit"
               aria-label="Maximum price per unit"
               className="min-h-11 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
             />

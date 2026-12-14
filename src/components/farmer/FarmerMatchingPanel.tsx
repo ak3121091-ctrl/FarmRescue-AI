@@ -127,7 +127,7 @@ export function FarmerMatchingPanel({
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-emerald-950/10 bg-white p-4 shadow-sm">
-        <div className="min-w-[260px] flex-1">
+        <div className="min-w-0 w-full sm:min-w-[260px] sm:flex-1">
           <label
             htmlFor="match-listing-select"
             className="block text-xs font-semibold uppercase tracking-wide text-slate-500"

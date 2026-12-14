@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import logging
 from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError as PostgrestAPIError
+import pytest
 from supabase_auth.errors import AuthApiError
 
+from app.core.cache import get_public_cache
 from app.core.config import Settings, get_settings
+from app.core.security import get_rate_limiter
 from app.core.supabase import get_db, get_optional_db, translate_postgrest_error
 from app.main import create_app
 from app.models.order import ALLOWED_ORDER_TRANSITIONS, OrderStatus
@@ -23,6 +26,13 @@ from app.services.matching_service import (
     QUANTITY_WEIGHT,
     evaluate_pair,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_singletons() -> None:
+    """Ensure rate limit buckets and public cache never bleed between tests."""
+    get_public_cache().clear()
+    get_rate_limiter().reset()
 
 
 class _InMemoryTableQuery:
@@ -44,6 +54,19 @@ class _InMemoryTableQuery:
     def insert(self, payload: dict) -> "_InMemoryTableQuery":
         self._op = "insert"
         self._payload = dict(payload)
+        return self
+
+    def upsert(
+        self,
+        payload: dict,
+        *,
+        on_conflict: str | None = None,
+        ignore_duplicates: bool = False,
+    ) -> "_InMemoryTableQuery":
+        self._op = "upsert"
+        self._payload = dict(payload)
+        self._on_conflict = on_conflict
+        self._ignore_duplicates = ignore_duplicates
         return self
 
     def update(self, payload: dict) -> "_InMemoryTableQuery":
@@ -98,9 +121,23 @@ class _InMemoryTableQuery:
     def execute(self) -> SimpleNamespace:
         rows = self._store.setdefault(self._table_name, [])
 
-        if self._op == "insert" and self._payload is not None:
+        if self._op in {"insert", "upsert"} and self._payload is not None:
             record = dict(self._payload)
+            if self._op == "upsert" and getattr(self, "_on_conflict", None):
+                conflict_col = str(getattr(self, "_on_conflict"))
+                conflict_val = record.get(conflict_col)
+                existing = next(
+                    (r for r in rows if conflict_val is not None and r.get(conflict_col) == conflict_val),
+                    None,
+                )
+                if existing is not None:
+                    if getattr(self, "_ignore_duplicates", False):
+                        return SimpleNamespace(data=[])
+                    existing.update(record)
+                    return SimpleNamespace(data=[dict(existing)])
+
             record.setdefault("id", str(uuid4()))
+            record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
             if self._table_name == "listings":
                 h = date.fromisoformat(str(record["harvest_date"]))
                 e = date.fromisoformat(str(record["expiry_date"]))
@@ -168,6 +205,9 @@ class _FakeRpcCall:
             listing = listings[0]
             if listing.get("status") != "available":
                 raise PostgrestAPIError({"code": "P0001", "message": f"LISTING_UNAVAILABLE: Listing is currently '{listing.get('status')}' and cannot accept new orders."})
+            expiry_raw = listing.get("expiry_date")
+            if expiry_raw and date.fromisoformat(str(expiry_raw)) < date.today():
+                raise PostgrestAPIError({"code": "P0001", "message": "LISTING_UNAVAILABLE: This crop listing has passed its expiry date."})
             if str(listing["farmer_id"]) == buyer_id:
                 raise PostgrestAPIError({"code": "P0001", "message": "SELF_ORDER_FORBIDDEN: Farmers cannot place purchase orders on their own listings."})
             avail = float(listing["quantity"])
@@ -192,6 +232,37 @@ class _FakeRpcCall:
                 "notes": self._params.get("p_notes"),
             }
             self._store.setdefault("orders", []).append(order)
+            notifs = self._store.setdefault("notifications", [])
+            for notif in (
+                {
+                    "id": str(uuid4()),
+                    "recipient_id": str(listing["farmer_id"]),
+                    "title": "New order received",
+                    "message": f"A buyer requested {qty:g} {listing['unit']} of {listing['crop_name']}.",
+                    "type": "order_received",
+                    "related_entity_type": "order",
+                    "related_entity_id": order["id"],
+                    "action_url": "/dashboard/farmer?tab=orders",
+                    "dedupe_key": f"order:{order['id']}:created:farmer:{listing['farmer_id']}",
+                    "is_read": False,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                {
+                    "id": str(uuid4()),
+                    "recipient_id": buyer_id,
+                    "title": "Order placed successfully",
+                    "message": f"Your rescue request for {qty:g} {listing['unit']} of {listing['crop_name']} is pending.",
+                    "type": "order_placed",
+                    "related_entity_type": "order",
+                    "related_entity_id": order["id"],
+                    "action_url": "/dashboard/buyer?tab=orders",
+                    "dedupe_key": f"order:{order['id']}:created:buyer:{buyer_id}",
+                    "is_read": False,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            ):
+                if not any(n.get("dedupe_key") == notif["dedupe_key"] for n in notifs):
+                    notifs.append(notif)
             return SimpleNamespace(data=[dict(order)])
 
         if self._fn_name == "transition_order_with_inventory":
@@ -220,7 +291,12 @@ class _FakeRpcCall:
             if listings and prev_status != new_status:
                 listing = listings[0]
                 active = {"pending", "confirmed", "ready_for_pickup"}
-                if new_status in {OrderStatus.REJECTED, OrderStatus.CANCELLED} and prev_status.value in active:
+                if (
+                    new_status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}
+                    and prev_status.value in active
+                    and not order.get("inventory_restored", False)
+                ):
+                    order["inventory_restored"] = True
                     listing["quantity"] = round(float(listing["quantity"]) + float(order["quantity"]), 2)
                     if listing["status"] in {"reserved", "sold"}:
                         listing["status"] = "available"
@@ -233,6 +309,32 @@ class _FakeRpcCall:
                     )
                     if float(listing["quantity"]) <= 0 and not has_other and listing["status"] in {"available", "reserved"}:
                         listing["status"] = "sold"
+                notifs = self._store.setdefault("notifications", [])
+                status_notif_type = {
+                    OrderStatus.CONFIRMED: "order_confirmed",
+                    OrderStatus.REJECTED: "order_rejected",
+                    OrderStatus.READY_FOR_PICKUP: "order_ready_for_pickup",
+                    OrderStatus.COMPLETED: "order_completed",
+                    OrderStatus.CANCELLED: "order_cancelled",
+                }.get(new_status)
+                if status_notif_type:
+                    dk = f"order:{order_id}:{new_status.value}:buyer"
+                    if not any(n.get("dedupe_key") == dk for n in notifs):
+                        notifs.append(
+                            {
+                                "id": str(uuid4()),
+                                "recipient_id": str(order["buyer_id"]),
+                                "title": f"Order {new_status.value.replace('_', ' ')}",
+                                "message": f"Order update for {listing.get('crop_name', 'produce')}.",
+                                "type": status_notif_type,
+                                "related_entity_type": "order",
+                                "related_entity_id": order_id,
+                                "action_url": "/dashboard/buyer?tab=orders",
+                                "dedupe_key": dk,
+                                "is_read": False,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
             return SimpleNamespace(data=[dict(order)])
 
         raise PostgrestAPIError({"code": "PGRST202", "message": f"Could not find function {self._fn_name}"})
@@ -874,13 +976,32 @@ def test_order_inventory_reservation_restoration_and_listing_sync() -> None:
     assert fake_db.store["listings"][0]["quantity"] == 40.0
     assert fake_db.store["listings"][0]["status"] == "available"
 
-    # Buyer B attempts to over-order 50 kg -> rejected with 422
+    # Buyer B attempts to over-order 50 kg -> rejected with 409 Conflict
     over_res = client.post(
         "/api/orders",
         headers={"Authorization": "Bearer buyer-b-token"},
         json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": 50},
     )
-    assert over_res.status_code == 422
+    assert over_res.status_code == 409
+
+    # Invalid quantities (0, negative) -> 400 Bad Request
+    assert client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": 0},
+    ).status_code == 400
+    assert client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": -5},
+    ).status_code == 400
+
+    # Missing listing -> 404 Not Found
+    assert client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": str(uuid4()), "buyer_id": buyer_b_id, "quantity": 5},
+    ).status_code == 404
 
     # Buyer B orders remaining 40 kg -> quantity becomes 0 and listing becomes reserved
     res_b = client.post(
@@ -902,6 +1023,40 @@ def test_order_inventory_reservation_restoration_and_listing_sync() -> None:
     assert cancel_b.status_code == 200
     assert fake_db.store["listings"][0]["quantity"] == 40.0
     assert fake_db.store["listings"][0]["status"] == "available"
+
+    # Duplicate cancellation attempt must NOT double-restore inventory
+    cancel_b_dup = client.patch(
+        f"/api/orders/{order_b_id}/status",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"status": "cancelled"},
+    )
+    assert cancel_b_dup.status_code == 200
+    assert fake_db.store["listings"][0]["quantity"] == 40.0
+
+    # Expired listing order attempt must be rejected with 409
+    expired_listing_id = str(uuid4())
+    fake_db.store["listings"].append(
+        {
+            "id": expired_listing_id,
+            "farmer_id": farmer_id,
+            "crop_name": "Yesterday Spinach",
+            "quantity": 25.0,
+            "unit": "kg",
+            "price_per_unit": 15.0,
+            "location": "Nashik, Maharashtra",
+            "harvest_date": (today - timedelta(days=4)).isoformat(),
+            "expiry_date": (today - timedelta(days=1)).isoformat(),
+            "freshness_window_days": 3,
+            "description": "Expired test produce.",
+            "status": "available",
+        }
+    )
+    expired_order = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": expired_listing_id, "buyer_id": buyer_b_id, "quantity": 5},
+    )
+    assert expired_order.status_code == 409
 
     # Buyer B re-orders 40 kg -> Farmer confirms A & completes A while B is still pending -> stays reserved
     res_b2 = client.post(
@@ -968,3 +1123,170 @@ def test_profile_response_schema_supports_indian_fields() -> None:
     assert profile.city_village == "Lasalgaon"
     assert profile.main_crops == ["Onions", "Tomatoes"]
     assert profile.role_locked is True
+
+
+def test_missing_order_rpc_fails_closed_with_503() -> None:
+    buyer_id = str(uuid4())
+    listing_id = str(uuid4())
+
+    class _NoRpcDb:
+        def __init__(self) -> None:
+            self.auth = _FakeAuthClient({"buyer-token": {"id": buyer_id, "email": "b@test.in"}})
+
+        def table(self, name: str) -> _InMemoryTableQuery:
+            if name == "profiles":
+                return _InMemoryTableQuery(
+                    {"profiles": [{"id": buyer_id, "role": "buyer", "email": "b@test.in"}]},
+                    "profiles",
+                )
+            return _InMemoryTableQuery({}, name)
+
+        def rpc(self, _name: str, _params: dict):  # type: ignore[no-untyped-def]
+            raise PostgrestAPIError({"code": "PGRST202", "message": "Could not find function"})
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = _unconfigured_settings
+    app.dependency_overrides[get_db] = lambda: _NoRpcDb()
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_id, "quantity": 10},
+    )
+    assert res.status_code == 503
+
+
+def test_notifications_ownership_mark_read_delete_and_dedupe() -> None:
+    farmer_id = str(uuid4())
+    buyer_id = str(uuid4())
+    other_buyer_id = str(uuid4())
+    today = date.today()
+
+    fake_db = _FakeSupabaseClient(
+        {
+            "profiles": [
+                {"id": farmer_id, "role": "farmer", "full_name": "Nashik Farmer", "location": "Nashik"},
+                {
+                    "id": buyer_id,
+                    "role": "buyer",
+                    "full_name": "Pune Bistro",
+                    "location": "Nashik",
+                    "preferred_crops": ["Tomatoes"],
+                },
+                {"id": other_buyer_id, "role": "buyer", "full_name": "Other Buyer", "location": "Mumbai"},
+            ],
+            "listings": [],
+            "orders": [],
+            "notifications": [],
+        },
+        tokens={
+            "farmer-token": {"id": farmer_id, "email": "f@test.in"},
+            "buyer-token": {"id": buyer_id, "email": "b@test.in"},
+            "other-token": {"id": other_buyer_id, "email": "o@test.in"},
+        },
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = _unconfigured_settings
+    app.dependency_overrides[get_db] = lambda: fake_db
+    client = TestClient(app)
+
+    # Farmer creates available listing -> background task emits matching buyer notification
+    listing_res = client.post(
+        "/api/listings",
+        headers={"Authorization": "Bearer farmer-token"},
+        json={
+            "farmer_id": farmer_id,
+            "crop_name": "Tomatoes",
+            "quantity": 100,
+            "unit": "kg",
+            "price_per_unit": 30,
+            "location": "Nashik",
+            "harvest_date": today.isoformat(),
+            "freshness_window_days": 3,
+            "description": "Fresh Nashik tomatoes.",
+        },
+    )
+    assert listing_res.status_code == 201
+    listing_id = listing_res.json()["id"]
+
+    # Buyer places order -> farmer & buyer receive order notifications
+    order_res = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_id, "quantity": 50},
+    )
+    assert order_res.status_code == 201
+
+    # Unauthenticated notifications request -> 401
+    assert client.get("/api/notifications").status_code == 401
+
+    farmer_notifs = client.get("/api/notifications", headers={"Authorization": "Bearer farmer-token"})
+    assert farmer_notifs.status_code == 200
+    assert farmer_notifs.json()["unread_count"] == 1
+    f_notif_id = farmer_notifs.json()["items"][0]["id"]
+
+    # Other user cannot read/delete farmer notification -> 403
+    assert client.patch(
+        f"/api/notifications/{f_notif_id}/read",
+        headers={"Authorization": "Bearer other-token"},
+    ).status_code == 403
+    assert client.delete(
+        f"/api/notifications/{f_notif_id}",
+        headers={"Authorization": "Bearer other-token"},
+    ).status_code == 403
+
+    # Farmer marks notification read
+    mark_res = client.patch(
+        f"/api/notifications/{f_notif_id}/read",
+        headers={"Authorization": "Bearer farmer-token"},
+    )
+    assert mark_res.status_code == 200
+    assert mark_res.json()["is_read"] is True
+
+    # Buyer marks all notifications read, then deletes one
+    buyer_notifs = client.get("/api/notifications", headers={"Authorization": "Bearer buyer-token"})
+    assert buyer_notifs.status_code == 200
+    assert buyer_notifs.json()["count"] >= 2
+    b_notif_id = buyer_notifs.json()["items"][0]["id"]
+
+    read_all = client.patch("/api/notifications/read-all", headers={"Authorization": "Bearer buyer-token"})
+    assert read_all.status_code == 200
+    assert read_all.json()["updated_count"] >= 2
+
+    del_res = client.delete(
+        f"/api/notifications/{b_notif_id}",
+        headers={"Authorization": "Bearer buyer-token"},
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+
+
+def test_rate_limiting_and_payload_size_limit() -> None:
+    tight_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        supabase_url=None,
+        supabase_anon_key=None,
+        supabase_service_role_key=None,
+        gemini_api_key=None,
+        rate_limit_enabled=True,
+        rate_limit_ai_per_minute=2,
+        max_request_body_bytes=512,
+    )
+
+    app = create_app(settings=tight_settings)
+    app.dependency_overrides[get_settings] = lambda: tight_settings
+    client = TestClient(app)
+
+    payload = {"message": "How does matching work?"}
+    assert client.post("/api/ai/chat", json=payload, headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 200
+    assert client.post("/api/ai/chat", json=payload, headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
+    # Untrusted peer cannot bypass rate limiting by spoofing X-Forwarded-For
+    limited = client.post("/api/ai/chat", json=payload, headers={"X-Forwarded-For": "203.0.113.12"})
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
+
+    # Oversized payload (>512 bytes) -> 413 (checked before route handlers)
+    oversized = client.post("/api/ai/chat", json={"message": "x" * 700})
+    assert oversized.status_code == 413

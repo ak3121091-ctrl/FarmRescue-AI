@@ -307,12 +307,26 @@ def _get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+_gemini_semaphore: asyncio.Semaphore | None = None
+_gemini_semaphore_limit: int = 0
+
+
+def _get_gemini_semaphore(max_concurrency: int) -> asyncio.Semaphore:
+    """Bound concurrent outbound Gemini API calls to avoid thread/quota exhaustion."""
+    global _gemini_semaphore, _gemini_semaphore_limit
+    limit = max(1, max_concurrency)
+    if _gemini_semaphore is None or _gemini_semaphore_limit != limit:
+        _gemini_semaphore = asyncio.Semaphore(limit)
+        _gemini_semaphore_limit = limit
+    return _gemini_semaphore
+
+
 async def _call_gemini(
     prompt: str,
     system_instruction: str,
     settings: Settings,
 ) -> tuple[str, str]:
-    """Invoke Gemini Interactions API via google-genai SDK with resilient model fallback."""
+    """Invoke Gemini Interactions API via google-genai SDK with concurrency cap & timeout."""
     api_key = settings.effective_gemini_key
     if not api_key:
         raise ValueError("Gemini API key is not configured.")
@@ -347,7 +361,9 @@ async def _call_gemini(
         assert last_exc is not None
         raise last_exc
 
-    return await asyncio.wait_for(asyncio.to_thread(_run), timeout=35.0)
+    sem = _get_gemini_semaphore(settings.gemini_max_concurrency)
+    async with sem:
+        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=35.0)
 
 
 async def generate_crop_description(

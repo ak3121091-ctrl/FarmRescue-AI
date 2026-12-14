@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { LogOut, Menu, Sprout, UserCheck, X } from "lucide-react";
+import { NotificationBell } from "@/components/notifications/NotificationBell";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { getDashboardPathForRole } from "@/lib/auth/redirects";
 
@@ -64,7 +65,7 @@ export function Navbar() {
             <span className="text-base font-bold tracking-tight">
               FarmRescue <span className="text-emerald-700">AI</span>
             </span>
-            <span className="text-[11px] font-medium text-slate-500">
+            <span className="hidden text-[11px] font-medium text-slate-500 min-[360px]:block">
               Agricultural Surplus Marketplace
             </span>
           </span>
@@ -113,7 +114,7 @@ export function Navbar() {
               <Link
                 href={dashboardHref}
                 aria-current={pathname.startsWith("/dashboard") ? "page" : undefined}
-                className={`rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                className={`whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
                   pathname.startsWith("/dashboard")
                     ? "bg-emerald-50 font-semibold text-emerald-800"
                     : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
@@ -121,7 +122,8 @@ export function Navbar() {
               >
                 Dashboard
               </Link>
-              <div className="ml-2 flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 py-1 pr-1.5 pl-3">
+              <NotificationBell />
+              <div className="ml-1 flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 py-1 pr-1.5 pl-3">
                 <UserCheck
                   className="h-4 w-4 text-emerald-700"
                   aria-hidden="true"
@@ -171,21 +173,24 @@ export function Navbar() {
           ) : null}
         </nav>
 
-        {/* Mobile menu button */}
-        <button
-          type="button"
-          onClick={() => setMobileOpen((prev) => !prev)}
-          aria-expanded={mobileOpen}
-          aria-controls="mobile-nav"
-          aria-label={mobileOpen ? "Close menu" : "Open menu"}
-          className="inline-flex h-11 w-11 items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100 lg:hidden"
-        >
-          {mobileOpen ? (
-            <X className="h-5 w-5" aria-hidden="true" />
-          ) : (
-            <Menu className="h-5 w-5" aria-hidden="true" />
-          )}
-        </button>
+        {/* Mobile controls: Notification bell (when signed in) + drawer toggle */}
+        <div className="flex items-center gap-1.5 lg:hidden">
+          {!isLoading && user && !needsOnboarding ? <NotificationBell /> : null}
+          <button
+            type="button"
+            onClick={() => setMobileOpen((prev) => !prev)}
+            aria-expanded={mobileOpen}
+            aria-controls="mobile-nav"
+            aria-label={mobileOpen ? "Close menu" : "Open menu"}
+            className="inline-flex h-11 w-11 items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100"
+          >
+            {mobileOpen ? (
+              <X className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Mobile navigation drawer */}
@@ -246,6 +251,18 @@ export function Navbar() {
                   }`}
                 >
                   Dashboard ({role ?? "user"})
+                </Link>
+                <Link
+                  href="/notifications"
+                  aria-current={pathname === "/notifications" ? "page" : undefined}
+                  onClick={() => setMobileOpen(false)}
+                  className={`flex min-h-11 items-center rounded-xl px-3 py-2 text-sm font-medium ${
+                    pathname === "/notifications"
+                      ? "bg-emerald-50 font-semibold text-emerald-800"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  Notifications
                 </Link>
                 <div className="my-1 border-t border-slate-100 pt-2">
                   <p className="px-3 text-xs text-slate-500">

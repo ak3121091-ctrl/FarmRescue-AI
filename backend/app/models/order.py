@@ -48,7 +48,7 @@ class OrderCreate(BaseModel):
 
     listing_id: UUID
     buyer_id: UUID
-    quantity: float = Field(..., gt=0, examples=[50.0])
+    quantity: float = Field(..., examples=[50.0])
     pickup_date: date | None = None
     notes: str | None = Field(default=None, max_length=1000)
 
