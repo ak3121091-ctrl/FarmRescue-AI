@@ -13,6 +13,7 @@ export interface Profile {
   full_name: string;
   organization_name: string | null;
   role: UserRole;
+  role_locked?: boolean;
   buyer_type: BuyerType | null;
   phone: string | null;
   state: string;

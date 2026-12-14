@@ -31,11 +31,18 @@ class ProfileBase(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=120)
     organization_name: str | None = Field(default=None, max_length=160)
     role: UserRole = UserRole.FARMER
+    role_locked: bool = False
     buyer_type: BuyerType | None = None
     phone: str | None = Field(default=None, max_length=40)
+    state: str = Field(default="", max_length=120)
+    district: str = Field(default="", max_length=120)
+    city_village: str = Field(default="", max_length=120)
     location: str = Field(default="", max_length=200)
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
+    farm_location: str | None = Field(default=None, max_length=200)
+    main_crops: list[str] = Field(default_factory=list)
+    typical_available_quantity: float | None = Field(default=None, gt=0)
     preferred_crops: list[str] = Field(default_factory=list)
     typical_order_quantity: float | None = Field(default=None, gt=0)
     preferred_unit: str | None = Field(default=None, max_length=30)

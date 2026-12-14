@@ -218,6 +218,10 @@ export function needsRoleSelection(
     return true;
   }
 
+  if (profile.role_locked === true) {
+    return false;
+  }
+
   if (profile.role === "admin" || profile.role === "buyer") {
     return false;
   }

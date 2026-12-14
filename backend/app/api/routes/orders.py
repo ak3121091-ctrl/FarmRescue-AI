@@ -1,10 +1,12 @@
-"""Order management endpoints for buyer purchase requests."""
+"""Order management endpoints with atomic inventory reservation and listing sync."""
 
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from postgrest.exceptions import APIError as PostgrestAPIError
 from supabase import Client
 
 from app.core.auth import AuthenticatedUser, get_current_user, require_buyer
@@ -23,26 +25,55 @@ from app.models.order import (
 )
 from app.models.user import UserRole
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
+_ACTIVE_ORDER_STATUSES = {
+    OrderStatus.PENDING.value,
+    OrderStatus.CONFIRMED.value,
+    OrderStatus.READY_FOR_PICKUP.value,
+}
 
-@router.post(
-    "",
-    response_model=OrderResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create a buyer purchase request",
-)
-def create_order(
+_RPC_ERROR_STATUS_MAP: dict[str, int] = {
+    "LISTING_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+    "ORDER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+    "LISTING_UNAVAILABLE": status.HTTP_409_CONFLICT,
+    "INVALID_TRANSITION": status.HTTP_409_CONFLICT,
+    "SELF_ORDER_FORBIDDEN": status.HTTP_400_BAD_REQUEST,
+    "INVALID_QUANTITY": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "INSUFFICIENT_INVENTORY": status.HTTP_422_UNPROCESSABLE_ENTITY,
+    "FORBIDDEN_PARTICIPANT": status.HTTP_403_FORBIDDEN,
+    "BUYER_ONLY_CANCEL": status.HTTP_403_FORBIDDEN,
+}
+
+
+class _RpcNotDeployedError(Exception):
+    """Internal signal when atomic RPC functions have not yet been migrated."""
+
+
+def _handle_rpc_exception(exc: Exception, context: str) -> None:
+    """Translate Postgres RPC business exceptions or PGRST202 missing-function errors."""
+    if isinstance(exc, PostgrestAPIError):
+        code = str(getattr(exc, "code", None) or "")
+        message = str(getattr(exc, "message", None) or str(exc))
+        if code == "PGRST202":
+            raise _RpcNotDeployedError() from exc
+
+        for prefix, http_status in _RPC_ERROR_STATUS_MAP.items():
+            marker = f"{prefix}:"
+            if marker in message:
+                detail = message.split(marker, 1)[1].strip()
+                raise HTTPException(status_code=http_status, detail=detail) from exc
+
+    raise translate_postgrest_error(exc, context=context) from exc
+
+
+def _create_order_cas_fallback(
+    db: Client,
     payload: OrderCreate,
-    current_buyer: AuthenticatedUser = Depends(require_buyer),
-    db: Client = Depends(get_db),
-) -> OrderResponse:
-    """Create a purchase request for an available crop listing."""
-    if payload.buyer_id != current_buyer.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Submitted buyer_id does not match the authenticated user.",
-        )
+) -> dict:
+    """Optimistic compare-and-swap fallback when Postgres RPCs are unavailable."""
     try:
         listing_res = (
             db.table("listings")
@@ -84,9 +115,30 @@ def create_order(
             ),
         )
 
+    remaining_qty = max(0.0, round(available_qty - payload.quantity, 2))
+    next_status = "reserved" if remaining_qty <= 0 else "available"
+
+    # Optimistic CAS prevents concurrent double-deduction
+    try:
+        reserve_res = (
+            db.table("listings")
+            .update({"quantity": remaining_qty, "status": next_status})
+            .eq("id", str(payload.listing_id))
+            .eq("status", "available")
+            .eq("quantity", listing["quantity"])
+            .execute()
+        )
+    except Exception as exc:
+        raise translate_postgrest_error(exc, context="listing inventory reservation") from exc
+
+    if not extract_rows(reserve_res):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Listing inventory changed concurrently. Please refresh and retry.",
+        )
+
     unit_price = float(listing["price_per_unit"])
     total_price = round(payload.quantity * unit_price, 2)
-
     order_payload = {
         "listing_id": str(payload.listing_id),
         "buyer_id": str(payload.buyer_id),
@@ -102,6 +154,13 @@ def create_order(
     try:
         response = db.table("orders").insert(order_payload).execute()
     except Exception as exc:
+        # Roll back reserved inventory if order insertion fails
+        try:
+            db.table("listings").update(
+                {"quantity": listing["quantity"], "status": "available"}
+            ).eq("id", str(payload.listing_id)).execute()
+        except Exception:
+            logger.exception("Failed to roll back listing inventory after order insert failure.")
         raise translate_postgrest_error(exc, context="order creation") from exc
 
     rows = extract_rows(response)
@@ -110,7 +169,187 @@ def create_order(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Supabase did not return the created order.",
         )
-    return OrderResponse.model_validate(rows[0])
+    return rows[0]
+
+
+def _sync_listing_inventory_fallback(
+    db: Client,
+    order: dict,
+    previous_status: OrderStatus,
+    new_status: OrderStatus,
+) -> None:
+    """Synchronize listing remaining quantity and status in fallback mode."""
+    if previous_status == new_status:
+        return
+
+    listing_res = (
+        db.table("listings")
+        .select("id,quantity,status")
+        .eq("id", str(order["listing_id"]))
+        .limit(1)
+        .execute()
+    )
+    listing_rows = extract_rows(listing_res)
+    if not listing_rows:
+        return
+    listing = listing_rows[0]
+
+    if (
+        new_status in {OrderStatus.REJECTED, OrderStatus.CANCELLED}
+        and previous_status.value in _ACTIVE_ORDER_STATUSES
+    ):
+        restored_qty = round(float(listing["quantity"]) + float(order["quantity"]), 2)
+        update_payload: dict[str, object] = {"quantity": restored_qty}
+        if listing["status"] in {"reserved", "sold"}:
+            update_payload["status"] = "available"
+        db.table("listings").update(update_payload).eq("id", str(listing["id"])).execute()
+    elif new_status == OrderStatus.COMPLETED:
+        sibling_res = (
+            db.table("orders")
+            .select("id,status")
+            .eq("listing_id", str(listing["id"]))
+            .execute()
+        )
+        has_other_active = any(
+            str(row.get("id")) != str(order.get("id"))
+            and str(row.get("status")) in _ACTIVE_ORDER_STATUSES
+            for row in extract_rows(sibling_res)
+        )
+        if (
+            float(listing["quantity"]) <= 0
+            and not has_other_active
+            and listing["status"] in {"available", "reserved"}
+        ):
+            db.table("listings").update({"status": "sold"}).eq("id", str(listing["id"])).execute()
+
+
+def _transition_order_fallback(
+    db: Client,
+    order_id: UUID,
+    current_user: AuthenticatedUser,
+    payload: OrderStatusUpdate,
+) -> dict:
+    """Non-RPC fallback for order status updates and inventory synchronization."""
+    try:
+        existing_res = (
+            db.table("orders")
+            .select("*")
+            .eq("id", str(order_id))
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        raise translate_postgrest_error(exc, context="order lookup") from exc
+
+    existing_rows = extract_rows(existing_res)
+    if not existing_rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+    existing = existing_rows[0]
+
+    is_buyer = str(current_user.id) == str(existing.get("buyer_id"))
+    is_farmer = str(current_user.id) == str(existing.get("farmer_id"))
+    is_admin = current_user.role == UserRole.ADMIN
+
+    if not (is_buyer or is_farmer or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to update this order.",
+        )
+
+    if is_buyer and not is_admin and payload.status != OrderStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Buyers can only cancel their own orders.",
+        )
+
+    current_status = OrderStatus(existing["status"])
+    allowed_targets = ALLOWED_ORDER_TRANSITIONS[current_status]
+    if payload.status not in allowed_targets:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot transition order from '{current_status.value}' to '{payload.status.value}'.",
+        )
+
+    update_fields: dict[str, object] = {"status": payload.status.value}
+    if payload.notes is not None:
+        update_fields["notes"] = payload.notes
+
+    try:
+        updated_res = (
+            db.table("orders")
+            .update(update_fields)
+            .eq("id", str(order_id))
+            .execute()
+        )
+    except Exception as exc:
+        raise translate_postgrest_error(exc, context="order status update") from exc
+
+    updated_rows = extract_rows(updated_res)
+    if not updated_rows:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order '{order_id}' not found.",
+        )
+
+    _sync_listing_inventory_fallback(db, existing, current_status, payload.status)
+    return updated_rows[0]
+
+
+@router.post(
+    "",
+    response_model=OrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a buyer purchase request",
+)
+def create_order(
+    payload: OrderCreate,
+    current_buyer: AuthenticatedUser = Depends(require_buyer),
+    db: Client = Depends(get_db),
+) -> OrderResponse:
+    """Create a purchase request and atomically reserve listing inventory."""
+    if payload.buyer_id != current_buyer.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Submitted buyer_id does not match the authenticated user.",
+        )
+
+    if hasattr(db, "rpc"):
+        try:
+            rpc_res = db.rpc(
+                "create_order_with_inventory",
+                {
+                    "p_listing_id": str(payload.listing_id),
+                    "p_buyer_id": str(payload.buyer_id),
+                    "p_quantity": payload.quantity,
+                    "p_pickup_date": (
+                        payload.pickup_date.isoformat() if payload.pickup_date else None
+                    ),
+                    "p_notes": payload.notes,
+                },
+            ).execute()
+            rows = extract_rows(rpc_res)
+            if not rows:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Supabase did not return the created order.",
+                )
+            return OrderResponse.model_validate(rows[0])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            try:
+                _handle_rpc_exception(exc, context="order creation")
+            except _RpcNotDeployedError:
+                logger.warning(
+                    "RPC create_order_with_inventory not found; using CAS fallback. "
+                    "Apply backend/migrations/20261214_security_profile_and_order_inventory.sql."
+                )
+
+    row = _create_order_cas_fallback(db, payload)
+    return OrderResponse.model_validate(row)
 
 
 @router.get(
@@ -226,108 +465,37 @@ def update_order_status(
     current_user: AuthenticatedUser = Depends(get_current_user),
     db: Client = Depends(get_db),
 ) -> OrderResponse:
-    """Advance or update an order's lifecycle status with participant and role checks."""
-    try:
-        existing_res = (
-            db.table("orders")
-            .select("*")
-            .eq("id", str(order_id))
-            .limit(1)
-            .execute()
-        )
-    except Exception as exc:
-        raise translate_postgrest_error(exc, context="order lookup") from exc
+    """Advance or update an order's status and sync parent listing inventory atomically."""
+    if hasattr(db, "rpc"):
+        try:
+            rpc_res = db.rpc(
+                "transition_order_with_inventory",
+                {
+                    "p_order_id": str(order_id),
+                    "p_actor_id": str(current_user.id),
+                    "p_actor_role": current_user.role.value,
+                    "p_new_status": payload.status.value,
+                    "p_notes": payload.notes,
+                    "p_update_notes": payload.notes is not None,
+                },
+            ).execute()
+            rows = extract_rows(rpc_res)
+            if not rows:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Order '{order_id}' not found.",
+                )
+            return OrderResponse.model_validate(rows[0])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            try:
+                _handle_rpc_exception(exc, context="order status update")
+            except _RpcNotDeployedError:
+                logger.warning(
+                    "RPC transition_order_with_inventory not found; using fallback. "
+                    "Apply backend/migrations/20261214_security_profile_and_order_inventory.sql."
+                )
 
-    existing_rows = extract_rows(existing_res)
-    if not existing_rows:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Order '{order_id}' not found.",
-        )
-    existing = existing_rows[0]
-
-    is_buyer = str(current_user.id) == str(existing.get("buyer_id"))
-    is_farmer = str(current_user.id) == str(existing.get("farmer_id"))
-    is_admin = current_user.role == UserRole.ADMIN
-
-    if not (is_buyer or is_farmer or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to update this order.",
-        )
-
-    # Buyers may only cancel their own orders; farmers manage fulfillment transitions
-    if is_buyer and not is_admin and payload.status != OrderStatus.CANCELLED:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Buyers can only cancel their own orders.",
-        )
-
-    current_status = OrderStatus(existing["status"])
-    allowed_targets = ALLOWED_ORDER_TRANSITIONS[current_status]
-    if payload.status not in allowed_targets:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot transition order from '{current_status.value}' to '{payload.status.value}'.",
-        )
-
-    update_fields: dict[str, object] = {"status": payload.status.value}
-    if payload.notes is not None:
-        update_fields["notes"] = payload.notes
-
-    try:
-        updated_res = (
-            db.table("orders")
-            .update(update_fields)
-            .eq("id", str(order_id))
-            .execute()
-        )
-    except Exception as exc:
-        raise translate_postgrest_error(exc, context="order status update") from exc
-
-    updated_rows = extract_rows(updated_res)
-    if not updated_rows:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Order '{order_id}' not found.",
-        )
-
-    # Keep listing status synchronized when a full-quantity order is confirmed, completed, or cancelled
-    _sync_listing_status_for_order(db, existing, current_status, payload.status)
-
-    return OrderResponse.model_validate(updated_rows[0])
-
-
-def _sync_listing_status_for_order(
-    db: Client,
-    order: dict,
-    previous_status: OrderStatus,
-    new_status: OrderStatus,
-) -> None:
-    """Update parent listing status when order covers the full listing quantity."""
-    if previous_status == new_status:
-        return
-
-    try:
-        listing_res = (
-            db.table("listings")
-            .select("id,quantity,status")
-            .eq("id", str(order["listing_id"]))
-            .limit(1)
-            .execute()
-        )
-        listing_rows = extract_rows(listing_res)
-        if not listing_rows:
-            return
-        listing = listing_rows[0]
-        full_quantity_ordered = float(order["quantity"]) >= float(listing["quantity"])
-
-        if new_status == OrderStatus.CONFIRMED and full_quantity_ordered and listing["status"] == "available":
-            db.table("listings").update({"status": "reserved"}).eq("id", str(listing["id"])).execute()
-        elif new_status == OrderStatus.COMPLETED and full_quantity_ordered and listing["status"] in {"available", "reserved"}:
-            db.table("listings").update({"status": "sold"}).eq("id", str(listing["id"])).execute()
-        elif new_status == OrderStatus.CANCELLED and listing["status"] == "reserved":
-            db.table("listings").update({"status": "available"}).eq("id", str(listing["id"])).execute()
-    except Exception:
-        # Listing synchronization is best-effort after the order status update succeeded
-        return
+    row = _transition_order_fallback(db, order_id, current_user, payload)
+    return OrderResponse.model_validate(row)

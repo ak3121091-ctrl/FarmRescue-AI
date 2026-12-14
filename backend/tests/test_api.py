@@ -14,7 +14,8 @@ from supabase_auth.errors import AuthApiError
 from app.core.config import Settings, get_settings
 from app.core.supabase import get_db, get_optional_db, translate_postgrest_error
 from app.main import create_app
-from app.models.user import BuyerPreferences
+from app.models.order import ALLOWED_ORDER_TRANSITIONS, OrderStatus
+from app.models.user import BuyerPreferences, ProfileResponse
 from app.services.matching_service import (
     FRESHNESS_WEIGHT,
     LOCATION_WEIGHT,
@@ -148,6 +149,95 @@ class _FakeAuthClient:
         return SimpleNamespace(user=SimpleNamespace(id=info["id"], email=info.get("email")))
 
 
+class _FakeRpcCall:
+    """In-memory stand-in for Supabase RPC execution with execute()."""
+
+    def __init__(self, store: dict[str, list[dict]], fn_name: str, params: dict) -> None:
+        self._store = store
+        self._fn_name = fn_name
+        self._params = params
+
+    def execute(self) -> SimpleNamespace:
+        if self._fn_name == "create_order_with_inventory":
+            listing_id = str(self._params["p_listing_id"])
+            buyer_id = str(self._params["p_buyer_id"])
+            qty = float(self._params["p_quantity"])
+            listings = [r for r in self._store.setdefault("listings", []) if str(r.get("id")) == listing_id]
+            if not listings:
+                raise PostgrestAPIError({"code": "P0002", "message": f"LISTING_NOT_FOUND: Listing '{listing_id}' not found."})
+            listing = listings[0]
+            if listing.get("status") != "available":
+                raise PostgrestAPIError({"code": "P0001", "message": f"LISTING_UNAVAILABLE: Listing is currently '{listing.get('status')}' and cannot accept new orders."})
+            if str(listing["farmer_id"]) == buyer_id:
+                raise PostgrestAPIError({"code": "P0001", "message": "SELF_ORDER_FORBIDDEN: Farmers cannot place purchase orders on their own listings."})
+            avail = float(listing["quantity"])
+            if qty <= 0:
+                raise PostgrestAPIError({"code": "P0001", "message": "INVALID_QUANTITY: Requested quantity must be greater than 0."})
+            if qty > avail:
+                raise PostgrestAPIError({"code": "P0001", "message": f"INSUFFICIENT_INVENTORY: Requested quantity ({qty:g}) exceeds available listing quantity ({avail:g} {listing['unit']})."})
+            remaining = max(0.0, round(avail - qty, 2))
+            listing["quantity"] = remaining
+            listing["status"] = "reserved" if remaining <= 0 else "available"
+            unit_price = float(listing["price_per_unit"])
+            order = {
+                "id": str(uuid4()),
+                "listing_id": listing_id,
+                "buyer_id": buyer_id,
+                "farmer_id": str(listing["farmer_id"]),
+                "quantity": qty,
+                "unit_price": unit_price,
+                "total_price": round(qty * unit_price, 2),
+                "status": OrderStatus.PENDING.value,
+                "pickup_date": self._params.get("p_pickup_date"),
+                "notes": self._params.get("p_notes"),
+            }
+            self._store.setdefault("orders", []).append(order)
+            return SimpleNamespace(data=[dict(order)])
+
+        if self._fn_name == "transition_order_with_inventory":
+            order_id = str(self._params["p_order_id"])
+            actor_id = str(self._params["p_actor_id"])
+            actor_role = str(self._params["p_actor_role"])
+            new_status = OrderStatus(str(self._params["p_new_status"]))
+            orders = [r for r in self._store.setdefault("orders", []) if str(r.get("id")) == order_id]
+            if not orders:
+                raise PostgrestAPIError({"code": "P0002", "message": f"ORDER_NOT_FOUND: Order '{order_id}' not found."})
+            order = orders[0]
+            is_buyer = str(order["buyer_id"]) == actor_id
+            is_farmer = str(order["farmer_id"]) == actor_id
+            is_admin = actor_role == "admin"
+            if not (is_buyer or is_farmer or is_admin):
+                raise PostgrestAPIError({"code": "42501", "message": "FORBIDDEN_PARTICIPANT: You do not have permission to update this order."})
+            if is_buyer and not is_admin and new_status != OrderStatus.CANCELLED:
+                raise PostgrestAPIError({"code": "42501", "message": "BUYER_ONLY_CANCEL: Buyers can only cancel their own orders."})
+            prev_status = OrderStatus(str(order["status"]))
+            if new_status not in ALLOWED_ORDER_TRANSITIONS[prev_status]:
+                raise PostgrestAPIError({"code": "P0001", "message": f"INVALID_TRANSITION: Cannot transition order from '{prev_status.value}' to '{new_status.value}'."})
+            order["status"] = new_status.value
+            if self._params.get("p_update_notes"):
+                order["notes"] = self._params.get("p_notes")
+            listings = [r for r in self._store.setdefault("listings", []) if str(r.get("id")) == str(order["listing_id"])]
+            if listings and prev_status != new_status:
+                listing = listings[0]
+                active = {"pending", "confirmed", "ready_for_pickup"}
+                if new_status in {OrderStatus.REJECTED, OrderStatus.CANCELLED} and prev_status.value in active:
+                    listing["quantity"] = round(float(listing["quantity"]) + float(order["quantity"]), 2)
+                    if listing["status"] in {"reserved", "sold"}:
+                        listing["status"] = "available"
+                elif new_status == OrderStatus.COMPLETED:
+                    has_other = any(
+                        str(r.get("id")) != order_id
+                        and str(r.get("listing_id")) == str(listing["id"])
+                        and str(r.get("status")) in active
+                        for r in self._store.get("orders", [])
+                    )
+                    if float(listing["quantity"]) <= 0 and not has_other and listing["status"] in {"available", "reserved"}:
+                        listing["status"] = "sold"
+            return SimpleNamespace(data=[dict(order)])
+
+        raise PostgrestAPIError({"code": "PGRST202", "message": f"Could not find function {self._fn_name}"})
+
+
 class _FakeSupabaseClient:
     def __init__(
         self,
@@ -159,6 +249,9 @@ class _FakeSupabaseClient:
 
     def table(self, name: str) -> _InMemoryTableQuery:
         return _InMemoryTableQuery(self.store, name)
+
+    def rpc(self, fn_name: str, params: dict) -> _FakeRpcCall:
+        return _FakeRpcCall(self.store, fn_name, params)
 
 
 def _unconfigured_settings() -> Settings:
@@ -724,3 +817,154 @@ def test_blank_env_var_does_not_shadow_dotenv_gemini_key(tmp_path, monkeypatch) 
 
     loaded = Settings(_env_file=str(env_file))  # type: ignore[call-arg]
     assert loaded.is_gemini_configured is True
+
+
+def test_order_inventory_reservation_restoration_and_listing_sync() -> None:
+    farmer_id = str(uuid4())
+    buyer_a_id = str(uuid4())
+    buyer_b_id = str(uuid4())
+    listing_id = str(uuid4())
+    today = date.today()
+
+    fake_db = _FakeSupabaseClient(
+        {
+            "profiles": [
+                {"id": farmer_id, "role": "farmer", "full_name": "Nashik Farmer", "location": "Nashik"},
+                {"id": buyer_a_id, "role": "buyer", "full_name": "Buyer A", "location": "Pune"},
+                {"id": buyer_b_id, "role": "buyer", "full_name": "Buyer B", "location": "Pune"},
+            ],
+            "listings": [
+                {
+                    "id": listing_id,
+                    "farmer_id": farmer_id,
+                    "crop_name": "Nashik Onions",
+                    "quantity": 100.0,
+                    "unit": "kg",
+                    "price_per_unit": 25.0,
+                    "location": "Nashik, Maharashtra",
+                    "harvest_date": today.isoformat(),
+                    "expiry_date": (today + timedelta(days=5)).isoformat(),
+                    "freshness_window_days": 5,
+                    "description": "Fresh graded onions.",
+                    "status": "available",
+                }
+            ],
+            "orders": [],
+        },
+        tokens={
+            "farmer-token": {"id": farmer_id, "email": "farmer@example.com"},
+            "buyer-a-token": {"id": buyer_a_id, "email": "buyera@example.com"},
+            "buyer-b-token": {"id": buyer_b_id, "email": "buyerb@example.com"},
+        },
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = _unconfigured_settings
+    app.dependency_overrides[get_db] = lambda: fake_db
+    client = TestClient(app)
+
+    # Buyer A orders 60 kg -> remaining 40 kg stays available
+    res_a = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-a-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_a_id, "quantity": 60},
+    )
+    assert res_a.status_code == 201
+    order_a_id = res_a.json()["id"]
+    assert fake_db.store["listings"][0]["quantity"] == 40.0
+    assert fake_db.store["listings"][0]["status"] == "available"
+
+    # Buyer B attempts to over-order 50 kg -> rejected with 422
+    over_res = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": 50},
+    )
+    assert over_res.status_code == 422
+
+    # Buyer B orders remaining 40 kg -> quantity becomes 0 and listing becomes reserved
+    res_b = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": 40},
+    )
+    assert res_b.status_code == 201
+    order_b_id = res_b.json()["id"]
+    assert fake_db.store["listings"][0]["quantity"] == 0.0
+    assert fake_db.store["listings"][0]["status"] == "reserved"
+
+    # Buyer B cancels -> restores 40 kg and reopens listing to available
+    cancel_b = client.patch(
+        f"/api/orders/{order_b_id}/status",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"status": "cancelled"},
+    )
+    assert cancel_b.status_code == 200
+    assert fake_db.store["listings"][0]["quantity"] == 40.0
+    assert fake_db.store["listings"][0]["status"] == "available"
+
+    # Buyer B re-orders 40 kg -> Farmer confirms A & completes A while B is still pending -> stays reserved
+    res_b2 = client.post(
+        "/api/orders",
+        headers={"Authorization": "Bearer buyer-b-token"},
+        json={"listing_id": listing_id, "buyer_id": buyer_b_id, "quantity": 40},
+    )
+    assert res_b2.status_code == 201
+    order_b2_id = res_b2.json()["id"]
+    assert fake_db.store["listings"][0]["status"] == "reserved"
+
+    assert client.patch(
+        f"/api/orders/{order_a_id}/status",
+        headers={"Authorization": "Bearer farmer-token"},
+        json={"status": "confirmed"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/orders/{order_a_id}/status",
+        headers={"Authorization": "Bearer farmer-token"},
+        json={"status": "completed"},
+    ).status_code == 200
+    assert fake_db.store["listings"][0]["status"] == "reserved"
+
+    # Complete second split order -> listing transitions to sold
+    assert client.patch(
+        f"/api/orders/{order_b2_id}/status",
+        headers={"Authorization": "Bearer farmer-token"},
+        json={"status": "confirmed"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/orders/{order_b2_id}/status",
+        headers={"Authorization": "Bearer farmer-token"},
+        json={"status": "completed"},
+    ).status_code == 200
+    assert fake_db.store["listings"][0]["status"] == "sold"
+
+
+def test_profile_response_schema_supports_indian_fields() -> None:
+    profile = ProfileResponse.model_validate(
+        {
+            "id": str(uuid4()),
+            "email": "farmer@example.in",
+            "full_name": "Ramesh Patil",
+            "organization_name": "Patil Farms",
+            "role": "farmer",
+            "role_locked": True,
+            "buyer_type": None,
+            "phone": "+919822112233",
+            "state": "Maharashtra",
+            "district": "Nashik",
+            "city_village": "Lasalgaon",
+            "location": "Lasalgaon, Nashik, Maharashtra",
+            "farm_location": "Pimpalgaon Road",
+            "main_crops": ["Onions", "Tomatoes"],
+            "typical_available_quantity": 400.0,
+            "preferred_crops": [],
+            "typical_order_quantity": None,
+            "preferred_unit": "kg",
+            "max_price_per_unit": None,
+        }
+    )
+    assert profile.state == "Maharashtra"
+    assert profile.district == "Nashik"
+    assert profile.city_village == "Lasalgaon"
+    assert profile.main_crops == ["Onions", "Tomatoes"]
+    assert profile.role_locked is True
