@@ -30,8 +30,17 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# env files (ignore secrets, keep sanitized templates tracked)
 .env*
+!.env.example
+!backend/.env.example
+
+# Python backend artifacts & virtual environments
+backend/.venv/
+backend/venv/
+backend/**/__pycache__/
+backend/.pytest_cache/
+backend/*.egg-info/
 
 # vercel
 .vercel
