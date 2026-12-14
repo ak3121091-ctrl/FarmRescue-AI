@@ -21,19 +21,6 @@ BEGIN
 END;
 $$;
 
--- Helper identifying trusted server/admin execution contexts
-CREATE OR REPLACE FUNCTION public.is_trusted_server_role()
-RETURNS BOOLEAN
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT (
-        current_user IN ('postgres', 'supabase_admin')
-        OR COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), '') = 'service_role'
-        OR COALESCE(auth.role(), '') = 'service_role'
-    );
-$$;
-
 -- -----------------------------------------------------------------------------
 -- 1. PROFILES TABLE
 -- Links to Supabase Auth users (auth.users) and stores farmer/buyer metadata.
@@ -184,35 +171,54 @@ CREATE TRIGGER on_auth_user_created
     FOR EACH ROW
     EXECUTE FUNCTION public.handle_new_auth_user();
 
--- Enforce profile role immutability and block client-side admin escalation
+-- Enforce profile role immutability and block client-side admin escalation.
+-- Uses SECURITY INVOKER and verified Supabase JWT claims (`auth.role() = 'service_role'`).
 CREATE OR REPLACE FUNCTION public.enforce_profile_role_security()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public
 AS $$
+DECLARE
+    v_jwt_role TEXT;
+    v_is_service_role BOOLEAN;
 BEGIN
-    IF public.is_trusted_server_role() THEN
+    v_jwt_role := COALESCE(
+        NULLIF(auth.role(), ''),
+        NULLIF(current_setting('request.jwt.claim.role', true), ''),
+        ''
+    );
+    v_is_service_role := (v_jwt_role = 'service_role');
+
+    IF v_is_service_role THEN
         RETURN NEW;
     END IF;
 
     IF TG_OP = 'INSERT' THEN
         IF NEW.role NOT IN ('farmer', 'buyer') THEN
-            RAISE EXCEPTION 'Public signup and client inserts only permit farmer or buyer roles.'
+            RAISE EXCEPTION 'Only a verified service_role request can assign the admin role.'
                 USING ERRCODE = '42501';
         END IF;
-        NEW.role_locked := TRUE;
+        IF v_jwt_role = 'authenticated' THEN
+            NEW.role_locked := TRUE;
+        END IF;
         RETURN NEW;
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
         IF NEW.role = 'admin' AND OLD.role IS DISTINCT FROM 'admin' THEN
-            RAISE EXCEPTION 'Only a trusted server administrator can assign the admin role.'
+            RAISE EXCEPTION 'Only a verified service_role request can assign the admin role.'
                 USING ERRCODE = '42501';
         END IF;
 
         IF NEW.role NOT IN ('farmer', 'buyer', 'admin') THEN
             RAISE EXCEPTION 'Invalid profile role.'
+                USING ERRCODE = '42501';
+        END IF;
+
+        IF COALESCE(OLD.role_locked, FALSE) = TRUE
+           AND COALESCE(NEW.role_locked, FALSE) = FALSE THEN
+            RAISE EXCEPTION 'Authenticated users cannot modify role_locked.'
                 USING ERRCODE = '42501';
         END IF;
 
@@ -234,9 +240,13 @@ BEGIN
            OR COALESCE(NEW.role_locked, FALSE) = TRUE
            OR NULLIF(trim(COALESCE(NEW.phone, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.state, '')), '') IS NOT NULL
+           OR NULLIF(trim(COALESCE(NEW.district, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.city_village, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.location, '')), '') IS NOT NULL
-           OR NULLIF(trim(COALESCE(NEW.organization_name, '')), '') IS NOT NULL THEN
+           OR NULLIF(trim(COALESCE(NEW.organization_name, '')), '') IS NOT NULL
+           OR NULLIF(trim(COALESCE(NEW.farm_location, '')), '') IS NOT NULL
+           OR cardinality(COALESCE(NEW.main_crops, ARRAY[]::TEXT[])) > 0
+           OR NEW.typical_available_quantity IS NOT NULL THEN
             NEW.role_locked := TRUE;
         END IF;
 

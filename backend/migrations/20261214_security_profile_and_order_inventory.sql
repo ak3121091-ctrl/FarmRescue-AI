@@ -56,17 +56,7 @@ WHERE role_locked = FALSE
 -- -----------------------------------------------------------------------------
 -- 2. PROFILE ROLE ESCALATION SECURITY (Postgres triggers + RLS enforcement)
 -- -----------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION public.is_trusted_server_role()
-RETURNS BOOLEAN
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT (
-        current_user IN ('postgres', 'supabase_admin')
-        OR COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), '') = 'service_role'
-        OR COALESCE(auth.role(), '') = 'service_role'
-    );
-$$;
+DROP FUNCTION IF EXISTS public.is_trusted_server_role();
 
 -- Never accept 'admin' from public signup user_metadata; only allow 'farmer' or 'buyer'
 -- (defaulting to 'farmer' until explicit onboarding completes).
@@ -166,33 +156,45 @@ BEGIN
 END;
 $$;
 
--- Enforce profile role immutability and block client-side admin escalation
+-- Enforce profile role immutability and block client-side admin escalation.
+-- Uses SECURITY INVOKER and verified Supabase JWT claims (`auth.role() = 'service_role'`),
+-- never `current_user`.
 CREATE OR REPLACE FUNCTION public.enforce_profile_role_security()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public
 AS $$
+DECLARE
+    v_jwt_role TEXT;
+    v_is_service_role BOOLEAN;
 BEGIN
-    -- Trusted server-side processes (service_role, postgres, supabase_admin) may set any valid role.
-    IF public.is_trusted_server_role() THEN
+    v_jwt_role := COALESCE(
+        NULLIF(auth.role(), ''),
+        NULLIF(current_setting('request.jwt.claim.role', true), ''),
+        ''
+    );
+    v_is_service_role := (v_jwt_role = 'service_role');
+
+    IF v_is_service_role THEN
         RETURN NEW;
     END IF;
 
     IF TG_OP = 'INSERT' THEN
         IF NEW.role NOT IN ('farmer', 'buyer') THEN
-            RAISE EXCEPTION 'Public signup and client inserts only permit farmer or buyer roles.'
+            RAISE EXCEPTION 'Only a verified service_role request can assign the admin role.'
                 USING ERRCODE = '42501';
         END IF;
-        -- Lock explicit role on direct profile creation
-        NEW.role_locked := TRUE;
+        IF v_jwt_role = 'authenticated' THEN
+            NEW.role_locked := TRUE;
+        END IF;
         RETURN NEW;
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
-        -- Never permit non-server callers to escalate to admin
+        -- Never permit non-service_role requests to escalate to admin
         IF NEW.role = 'admin' AND OLD.role IS DISTINCT FROM 'admin' THEN
-            RAISE EXCEPTION 'Only a trusted server administrator can assign the admin role.'
+            RAISE EXCEPTION 'Only a verified service_role request can assign the admin role.'
                 USING ERRCODE = '42501';
         END IF;
 
@@ -201,7 +203,13 @@ BEGIN
                 USING ERRCODE = '42501';
         END IF;
 
-        -- Established roles cannot be changed by the user
+        IF COALESCE(OLD.role_locked, FALSE) = TRUE
+           AND COALESCE(NEW.role_locked, FALSE) = FALSE THEN
+            RAISE EXCEPTION 'Authenticated users cannot modify role_locked.'
+                USING ERRCODE = '42501';
+        END IF;
+
+        -- Established roles cannot be changed by authenticated users
         IF COALESCE(OLD.role_locked, FALSE) = TRUE THEN
             IF NEW.role IS DISTINCT FROM OLD.role THEN
                 RAISE EXCEPTION 'Existing account role cannot be changed.'
@@ -221,9 +229,13 @@ BEGIN
            OR COALESCE(NEW.role_locked, FALSE) = TRUE
            OR NULLIF(trim(COALESCE(NEW.phone, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.state, '')), '') IS NOT NULL
+           OR NULLIF(trim(COALESCE(NEW.district, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.city_village, '')), '') IS NOT NULL
            OR NULLIF(trim(COALESCE(NEW.location, '')), '') IS NOT NULL
-           OR NULLIF(trim(COALESCE(NEW.organization_name, '')), '') IS NOT NULL THEN
+           OR NULLIF(trim(COALESCE(NEW.organization_name, '')), '') IS NOT NULL
+           OR NULLIF(trim(COALESCE(NEW.farm_location, '')), '') IS NOT NULL
+           OR cardinality(COALESCE(NEW.main_crops, ARRAY[]::TEXT[])) > 0
+           OR NEW.typical_available_quantity IS NOT NULL THEN
             NEW.role_locked := TRUE;
         END IF;
 
