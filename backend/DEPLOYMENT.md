@@ -51,13 +51,16 @@
 
 ## 3. Manual Supabase Migration Steps (Required Before Production Launch)
 
+For fresh installs start with `backend/supabase_schema.sql`. For upgrades apply only outstanding numbered migrations. Never run historical scripts in `backend/history`. Migration 005 backfills order details from current listings because earlier values were not stored. Deploy the database before the API and UI.
+
 Apply migrations strictly in numerical order against your Supabase SQL Editor (after reviewing and taking a database snapshot):
 
 1. `backend/migrations/001_security_and_profile_compatibility.sql`
 2. `backend/migrations/002_fix_profile_role_security.sql`
 3. `backend/migrations/003_production_hardening_and_notifications.sql`
 4. `backend/migrations/004_reviewed_inventory_and_notifications_hardening.sql`
-5. Verify read-only using `backend/migrations/verify_production_db.sql`
+5. `backend/migrations/005_order_history.sql`
+6. Verify read-only using `backend/migrations/verify_production_db.sql`
 
 After applying `003`:
 - Verify RLS is enabled on `profiles`, `listings`, `orders`, and `notifications`.

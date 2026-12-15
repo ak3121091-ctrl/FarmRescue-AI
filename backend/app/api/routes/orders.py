@@ -37,6 +37,7 @@ _RPC_ERROR_STATUS_MAP: dict[str, int] = {
     "LISTING_UNAVAILABLE": status.HTTP_409_CONFLICT,
     "INVALID_TRANSITION": status.HTTP_409_CONFLICT,
     "SELF_ORDER_FORBIDDEN": status.HTTP_400_BAD_REQUEST,
+    "INVALID_PICKUP": 422,
     "INVALID_QUANTITY": status.HTTP_400_BAD_REQUEST,
     "INSUFFICIENT_INVENTORY": status.HTTP_409_CONFLICT,
     "FORBIDDEN_PARTICIPANT": status.HTTP_403_FORBIDDEN,
@@ -180,7 +181,7 @@ def list_orders(
             query = query.eq("status", order_status.value)
 
         response = (
-            query.order("created_at", desc=True)
+            query.order("created_at", desc=True).order("id")
             .range(offset, offset + limit - 1)
             .execute()
         )

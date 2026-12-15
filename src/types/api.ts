@@ -90,6 +90,7 @@ export interface ListingCreatePayload {
 }
 
 export interface ListingUpdatePayload {
+  expected_updated_at: string | null;
   crop_name?: string;
   quantity?: number;
   unit?: string;
@@ -135,6 +136,7 @@ export type OrderStatus =
   | "cancelled";
 
 export interface Order {
+  listing_snapshot?: Pick<Listing, "crop_name" | "unit" | "location"> | null;
   id: string;
   listing_id: string;
   buyer_id: string;

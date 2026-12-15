@@ -98,7 +98,7 @@ export function BuyerOrdersPanel({
         return false;
       }
       if (!query) return true;
-      const listing = listingsById[order.listing_id];
+      const listing = order.listing_snapshot ?? listingsById[order.listing_id];
       return (
         (listing?.crop_name.toLowerCase().includes(query) ?? false) ||
         (listing?.location.toLowerCase().includes(query) ?? false) ||
@@ -271,7 +271,7 @@ export function BuyerOrdersPanel({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((order) => {
-                  const listing = listingsById[order.listing_id];
+                  const listing = order.listing_snapshot ?? listingsById[order.listing_id];
                   return (
                     <tr key={order.id} className="hover:bg-emerald-50/30">
                       <th scope="row" className="px-5 py-4 font-normal">
@@ -327,7 +327,7 @@ export function BuyerOrdersPanel({
 
           <div className="grid gap-4 md:hidden">
             {filtered.map((order) => {
-              const listing = listingsById[order.listing_id];
+              const listing = order.listing_snapshot ?? listingsById[order.listing_id];
               return (
                 <article
                   key={order.id}
@@ -394,13 +394,13 @@ export function BuyerOrdersPanel({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-sm font-bold text-slate-900">
-                  {listingsById[selectedOrder.listing_id]?.crop_name ??
+                  {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id])?.crop_name ??
                     `Order #${selectedOrder.id.slice(0, 8)}`}
                 </p>
-                {listingsById[selectedOrder.listing_id]?.location ? (
+                {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id])?.location ? (
                   <p className="mt-0.5 inline-flex items-center gap-1 text-xs text-slate-500">
                     <MapPin className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                    {listingsById[selectedOrder.listing_id].location}
+                    {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id]).location}
                   </p>
                 ) : null}
               </div>
@@ -468,7 +468,7 @@ export function BuyerOrdersPanel({
                 <dt className="text-xs text-slate-500">Quantity</dt>
                 <dd className="mt-1 font-bold text-slate-900 tabular-nums">
                   {formatNumber(selectedOrder.quantity)}{" "}
-                  {listingsById[selectedOrder.listing_id]?.unit ?? "units"}
+                  {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id])?.unit ?? "units"}
                 </dd>
               </div>
               <div>
