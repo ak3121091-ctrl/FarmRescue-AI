@@ -1,5 +1,6 @@
 """Order Pydantic schemas and order lifecycle transitions."""
 
+from decimal import Decimal
 from datetime import date, datetime
 from enum import Enum
 from uuid import UUID
@@ -48,7 +49,15 @@ class OrderCreate(BaseModel):
 
     listing_id: UUID
     buyer_id: UUID
-    quantity: float = Field(..., examples=[50.0])
+    quantity: float = Field(..., allow_inf_nan=False, examples=[50.0])
+
+    @field_validator("quantity")
+    @classmethod
+    def validate_precision(cls, value: float) -> float:
+        if Decimal(str(value)).normalize().as_tuple().exponent < -2:
+            raise ValueError("Use at most two decimal places")
+        return value
+
     pickup_date: date | None = None
     notes: str | None = Field(default=None, max_length=1000)
 
@@ -78,6 +87,12 @@ class OrderStatusUpdate(BaseModel):
         return cleaned or None
 
 
+class ListingSnapshot(BaseModel):
+    crop_name: str
+    unit: str
+    location: str
+
+
 class OrderResponse(BaseModel):
     """Order record returned by the API."""
 
@@ -88,6 +103,7 @@ class OrderResponse(BaseModel):
     buyer_id: UUID
     farmer_id: UUID
     quantity: float
+    listing_snapshot: ListingSnapshot | None = None
     unit_price: float
     total_price: float
     status: OrderStatus

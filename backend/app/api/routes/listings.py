@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from supabase import Client
 
+from app.utils.dates import market_today
 from app.core.auth import AuthenticatedUser, get_optional_current_user, require_farmer
 from app.core.cache import PublicTTLCache, get_public_cache
 from app.core.config import Settings, get_settings
@@ -74,7 +75,8 @@ def create_listing(
 
     cache.invalidate_prefix("public_listings")
     created_row = rows[0]
-    if created_row.get("status") == ListingStatus.AVAILABLE.value:
+    if (created_row.get("status") == ListingStatus.AVAILABLE.value
+            and parse_iso_date(created_row["expiry_date"]) >= market_today()):
         background_tasks.add_task(notify_matching_buyers_for_listing, db, created_row)
     return ListingResponse.model_validate(created_row)
 
@@ -127,6 +129,7 @@ def list_listings(
         if not is_owner_query and not is_admin:
             effective_status = ListingStatus.AVAILABLE
 
+    today = market_today().isoformat()
     # Cache ONLY public, non-user-scoped available listing reads briefly for 1000-user read scale
     is_public_cacheable = (
         effective_status == ListingStatus.AVAILABLE
@@ -134,7 +137,7 @@ def list_listings(
         and settings.public_cache_ttl_seconds > 0
     )
     cache_key = (
-        f"public_listings:list:{crop_name or ''}:{location or ''}:"
+        f"public_listings:list:{today}:{crop_name or ''}:{location or ''}:"
         f"{max_price if max_price is not None else ''}:{min_quantity if min_quantity is not None else ''}:"
         f"{limit}:{offset}"
     )
@@ -148,6 +151,8 @@ def list_listings(
 
         if effective_status is not None:
             query = query.eq("status", effective_status.value)
+        if effective_status == ListingStatus.AVAILABLE:
+            query = query.gte("expiry_date", today).gte("quantity", 0.01)
         if crop_name:
             query = query.ilike("crop_name", f"%{crop_name.strip()}%")
         if location:
@@ -160,7 +165,7 @@ def list_listings(
             query = query.gte("quantity", min_quantity)
 
         response = (
-            query.order("created_at", desc=True)
+            query.order("created_at", desc=True).order("id")
             .range(offset, offset + limit - 1)
             .execute()
         )
@@ -206,7 +211,9 @@ def get_listing(
         )
 
     listing = rows[0]
-    if listing.get("status") != ListingStatus.AVAILABLE.value:
+    if (listing.get("status") != ListingStatus.AVAILABLE.value
+            or parse_iso_date(listing["expiry_date"]) < market_today()
+            or listing["quantity"] <= 0):
         if current_user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -262,6 +269,9 @@ def update_listing(
         )
 
     update_data = payload.model_dump(exclude_unset=True)
+    version = update_data.pop("expected_updated_at", None)
+    if {"quantity", "status", "unit"} & update_data.keys() and not version:
+        raise HTTPException(409, "Refresh the listing before changing inventory.")
     if not update_data:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -318,16 +328,18 @@ def update_listing(
         )
 
     try:
-        response = (
-            db.table("listings")
-            .update(update_data)
-            .eq("id", str(listing_id))
-            .execute()
-        )
+        query = db.table("listings").update(update_data).eq("id", str(listing_id))
+        if version:
+            query = query.eq("updated_at", version.isoformat())
+        response = query.execute()
     except Exception as exc:
+        if "ACTIVE_ORDER" in str(exc):
+            raise HTTPException(409, "Finish active orders before changing crop or unit.") from exc
         raise translate_postgrest_error(exc, context="listing update") from exc
 
     rows = extract_rows(response)
+    if not rows and version:
+        raise HTTPException(409, "Listing changed. Refresh before editing again.")
     if not rows:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -391,13 +403,20 @@ def delete_listing(
         )
 
     try:
+        linked = db.table("orders").select("id").eq("listing_id", str(listing_id)).limit(1).execute()
+        if extract_rows(linked):
+            raise HTTPException(409, "Listings with order history cannot be deleted.")
         response = (
             db.table("listings")
             .delete()
             .eq("id", str(listing_id))
             .execute()
         )
+    except HTTPException:
+        raise
     except Exception as exc:
+        if getattr(exc, "code", None) in {"23503", "23001"}:
+            raise HTTPException(409, "Listings with order history cannot be deleted.") from exc
         raise translate_postgrest_error(exc, context="listing deletion") from exc
 
     rows = extract_rows(response)

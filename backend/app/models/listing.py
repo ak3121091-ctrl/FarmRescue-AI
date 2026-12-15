@@ -116,6 +116,7 @@ class ListingUpdate(BaseModel):
     """Payload to update an existing crop listing."""
 
     crop_name: str | None = Field(default=None, min_length=1, max_length=120)
+    expected_updated_at: datetime | None = None
     quantity: float | None = Field(default=None, gt=0)
     unit: str | None = Field(default=None, min_length=1, max_length=30)
     price_per_unit: float | None = Field(default=None, ge=0)
@@ -153,7 +154,13 @@ class ListingUpdate(BaseModel):
 
     @model_validator(mode="after")
     def validate_coordinates_pair(self) -> "ListingUpdate":
-        """Ensure latitude and longitude are provided together when updating coordinates."""
+        required = {"description", "crop_name", "quantity", "unit", "price_per_unit", "location",
+                    "harvest_date", "expiry_date", "status", "freshness_window_days"}
+        for field in required & self.model_fields_set:
+            if getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        if ("latitude" in self.model_fields_set) != ("longitude" in self.model_fields_set):
+            raise ValueError("Update both coordinates together")
         if (self.latitude is None) != (self.longitude is None):
             raise ValueError("Both latitude and longitude must be provided together.")
         return self

@@ -14,6 +14,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from app.models.user import BuyerPreferences, BuyerType
+from app.utils.dates import market_today
 from app.utils.helpers import (
     convert_to_kg_if_weight,
     haversine_km,
@@ -226,7 +227,7 @@ def _score_freshness(
     reference_date: date | None = None,
 ) -> tuple[float, str]:
     """Compute freshness/urgency score (0-100) prioritizing soon-to-expire rescue crops."""
-    today = reference_date or date.today()
+    today = reference_date or market_today()
     harvest_dt = parse_iso_date(harvest_date_val)
 
     if expiry_date_val is not None:
@@ -277,6 +278,7 @@ def _score_price(
     price_per_unit: float,
     unit: str,
     max_price_per_unit: float | None,
+    desired_unit: str | None = None,
 ) -> tuple[float, str]:
     """Compute price compatibility score (0-100) against buyer ceiling."""
     if max_price_per_unit is None:
@@ -286,6 +288,14 @@ def _score_price(
             75.0,
             f"Listed at {price_per_unit:.2f}/{unit}; no buyer price ceiling set.",
         )
+
+    if desired_unit and normalize_text(desired_unit) != normalize_text(unit):
+        source = convert_to_kg_if_weight(1, unit)
+        target = convert_to_kg_if_weight(1, desired_unit)
+        if not source or not target:
+            return 50.0, f"Cannot compare prices per {unit} and {desired_unit} without a conversion."
+        price_per_unit *= target / source
+        unit = desired_unit
 
     if max_price_per_unit == 0:
         if price_per_unit == 0:
@@ -362,6 +372,7 @@ def evaluate_pair(
         price_per_unit=float(listing["price_per_unit"]),
         unit=str(listing["unit"]),
         max_price_per_unit=buyer.max_price_per_unit,
+        desired_unit=buyer.desired_unit,
     )
 
     loc_contrib = round(loc_score * LOCATION_WEIGHT, 2)
@@ -424,7 +435,7 @@ def rank_listings_for_buyer(
     reference_date: date | None = None,
 ) -> MatchingResponse:
     """Rank available crop listings for a given buyer profile/preferences."""
-    today = reference_date or date.today()
+    today = reference_date or market_today()
     norm_crop_filter = normalize_text(crop_filter)
     recommendations: list[MatchRecommendation] = []
     evaluated = 0
@@ -485,9 +496,12 @@ def rank_buyers_for_listing(
     reference_date: date | None = None,
 ) -> MatchingResponse:
     """Rank buyer profiles for a specific farmer crop listing."""
-    today = reference_date or date.today()
+    today = reference_date or market_today()
     recommendations: list[MatchRecommendation] = []
     evaluated = 0
+
+    if listing.get("expiry_date") and parse_iso_date(listing["expiry_date"]) < today:
+        buyer_profiles = []
 
     for profile in buyer_profiles:
         # Never match a farmer to their own profile

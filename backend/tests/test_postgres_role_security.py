@@ -69,6 +69,9 @@ $$;
 
 DO $$
 BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        CREATE ROLE anon NOLOGIN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
         CREATE ROLE authenticated NOLOGIN;
     END IF;
@@ -137,7 +140,7 @@ def test_postgresql_profile_role_security_and_rls() -> None:
     _exec_sql(SCHEMA_FILE.read_text(encoding="utf-8"))
     _exec_sql(MIGRATION_001.read_text(encoding="utf-8"))
     _exec_sql(MIGRATION_002.read_text(encoding="utf-8"))
-    _exec_sql("GRANT SELECT, INSERT, UPDATE ON public.profiles TO authenticated;")
+    _exec_sql("GRANT SELECT, INSERT, UPDATE ON public.profiles TO authenticated, service_role;")
 
     farmer_id = str(uuid4())
     buyer_id = str(uuid4())
@@ -193,7 +196,7 @@ def test_postgresql_profile_role_security_and_rls() -> None:
             "authenticated",
             f"INSERT INTO public.profiles (id, full_name, role) VALUES ('{direct_attacker_id}', 'Attacker', 'admin');",
         ),
-        "policy",
+        "Only a verified service_role request can assign the admin role",
     )
 
     # 5. Authenticated farmer cannot become admin

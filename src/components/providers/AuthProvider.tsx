@@ -48,10 +48,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(configured);
+  const profileRequest = useRef(0);
   const activeUserIdRef = useRef<string | null>(null);
 
   const loadProfileForUser = useCallback(
     async (targetUser: User | null): Promise<Profile | null> => {
+      const request = ++profileRequest.current;
       if (!targetUser) {
         setProfile(null);
         setProfileError(null);
@@ -67,6 +69,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         supabase,
         targetUser.id,
       );
+      if (activeUserIdRef.current !== targetUser.id || request !== profileRequest.current) {
+        return null;
+      }
       if (error) {
         setProfileError(error);
         setProfile(null);
@@ -87,11 +92,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     let cancelled = false;
+    let authEvent = 0;
 
     const initializeSession = async () => {
       try {
         const { data, error } = await supabase.auth.getSession();
-        if (cancelled) return;
+        if (cancelled || authEvent) return;
 
         if (error) {
           setSession(null);
@@ -110,7 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           await loadProfileForUser(currentSession.user);
         }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && !authEvent) {
           setIsLoading(false);
         }
       }
@@ -122,6 +128,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (cancelled) return;
+      const event = ++authEvent;
       const nextUserId = nextSession?.user?.id ?? null;
       const isNewUserSession =
         nextUserId !== null && nextUserId !== activeUserIdRef.current;
@@ -132,10 +139,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       if (nextSession?.user) {
         if (isNewUserSession) {
+          setProfile(null);
+          setProfileError(null);
           setIsLoading(true);
         }
         void loadProfileForUser(nextSession.user).finally(() => {
-          if (!cancelled && isNewUserSession) {
+          if (!cancelled && event === authEvent) {
             setIsLoading(false);
           }
         });
@@ -148,6 +157,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true;
+      activeUserIdRef.current = null;
       subscription.unsubscribe();
     };
   }, [loadProfileForUser]);
@@ -161,6 +171,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (supabase) {
       await supabase.auth.signOut();
     }
+    activeUserIdRef.current = null;
+    profileRequest.current++;
     setSession(null);
     setUser(null);
     setProfile(null);

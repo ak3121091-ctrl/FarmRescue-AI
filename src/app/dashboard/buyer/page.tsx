@@ -78,7 +78,6 @@ function BuyerDashboardContent() {
     tabParam && VALID_TABS.has(tabParam) ? tabParam : "overview";
 
   const [availableListings, setAvailableListings] = useState<Listing[]>([]);
-  const [orderedListingsMap, setOrderedListingsMap] = useState<Record<string, Listing>>({});
   const [orders, setOrders] = useState<Order[]>([]);
   const [selectedListing, setSelectedListing] = useState<Listing | null>(null);
   const [fetchedDeepLinkedListing, setFetchedDeepLinkedListing] =
@@ -116,32 +115,6 @@ function BuyerDashboardContent() {
     router.replace("/login?next=%2Fdashboard%2Fbuyer");
   }, [router, signOut]);
 
-  const hydrateMissingOrderListings = useCallback(
-    async (avail: Listing[], fetchedOrders: Order[]): Promise<Record<string, Listing>> => {
-      const availIds = new Set(avail.map((l) => l.id));
-      const missingIds = Array.from(
-        new Set(
-          fetchedOrders
-            .map((o) => o.listing_id)
-            .filter((id) => Boolean(id) && !availIds.has(id)),
-        ),
-      );
-      if (missingIds.length === 0) return {};
-
-      const settled = await Promise.allSettled(
-        missingIds.slice(0, 25).map((id) => listingsApi.get(id)),
-      );
-      const extraMap: Record<string, Listing> = {};
-      for (const res of settled) {
-        if (res.status === "fulfilled" && res.value) {
-          extraMap[res.value.id] = res.value;
-        }
-      }
-      return extraMap;
-    },
-    [],
-  );
-
   const refreshBuyerData = useCallback(async () => {
     if (!user) return;
     setIsRefreshing(true);
@@ -149,16 +122,11 @@ function BuyerDashboardContent() {
 
     try {
       const [listingsRes, ordersRes] = await Promise.all([
-        listingsApi.list({ status: "available", limit: 100 }),
-        ordersApi.list({ buyer_id: user.id, limit: 100 }),
+        listingsApi.all({ status: "available" }),
+        ordersApi.all({ buyer_id: user.id }),
       ]);
-      const extraMap = await hydrateMissingOrderListings(
-        listingsRes.items,
-        ordersRes.items,
-      );
       setAvailableListings(listingsRes.items);
       setOrders(ordersRes.items);
-      setOrderedListingsMap(extraMap);
       setSessionExpired(false);
       void refreshNotifications();
     } catch (err) {
@@ -170,7 +138,7 @@ function BuyerDashboardContent() {
       setIsLoadingData(false);
       setIsRefreshing(false);
     }
-  }, [hydrateMissingOrderListings, refreshNotifications, user]);
+  }, [refreshNotifications, user]);
 
   useEffect(() => {
     if (!user) return;
@@ -179,17 +147,12 @@ function BuyerDashboardContent() {
     void (async () => {
       try {
         const [listingsRes, ordersRes] = await Promise.all([
-          listingsApi.list({ status: "available", limit: 100 }),
-          ordersApi.list({ buyer_id: user.id, limit: 100 }),
+          listingsApi.all({ status: "available" }),
+          ordersApi.all({ buyer_id: user.id }),
         ]);
-        const extraMap = await hydrateMissingOrderListings(
-          listingsRes.items,
-          ordersRes.items,
-        );
         if (cancelled) return;
         setAvailableListings(listingsRes.items);
         setOrders(ordersRes.items);
-        setOrderedListingsMap(extraMap);
         setDataError(null);
         setSessionExpired(false);
       } catch (err) {
@@ -208,7 +171,7 @@ function BuyerDashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [hydrateMissingOrderListings, user]);
+  }, [user]);
 
   // Fetch deep-linked listing from landing page only if not already in availableListings
   useEffect(() => {
@@ -252,12 +215,12 @@ function BuyerDashboardContent() {
   ]);
 
   const listingsById = useMemo(() => {
-    const map: Record<string, Listing> = { ...orderedListingsMap };
+    const map: Record<string, Listing> = {};
     for (const item of availableListings) {
       map[item.id] = item;
     }
     return map;
-  }, [availableListings, orderedListingsMap]);
+  }, [availableListings]);
 
   const urgentListings = useMemo(
     () =>
@@ -560,7 +523,7 @@ function BuyerDashboardContent() {
                   ) : (
                     <ul className="divide-y divide-slate-100">
                       {orders.slice(0, 5).map((order) => {
-                        const linkedListing = listingsById[order.listing_id];
+                        const linkedListing = order.listing_snapshot ?? listingsById[order.listing_id];
                         return (
                           <li
                             key={order.id}

@@ -272,8 +272,9 @@ export function ListingForm({
       const saved =
         isEdit && initialListing
           ? await listingsApi.update(initialListing.id, {
+              expected_updated_at: initialListing.updated_at,
               crop_name: cropName.trim(),
-              quantity: parsedQty,
+              ...(parsedQty !== initialListing.quantity ? { quantity: parsedQty } : {}),
               unit: unit.trim().toLowerCase(),
               price_per_unit: parsedPrice,
               location: location.trim(),

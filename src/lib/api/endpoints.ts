@@ -34,7 +34,22 @@ export const healthApi = {
     }),
 };
 
+// Dashboards calculate totals and search locally, so consume every page.
+async function collectPages<T extends { id: string }>(
+  fetchPage: (offset: number) => Promise<{ items: T[] }>,
+) {
+  const rows = new Map<string, T>();
+  for (let offset = 0; ; offset += 100) {
+    const { items } = await fetchPage(offset);
+    for (const item of items) rows.set(item.id, item);
+    if (items.length < 100) return { items: Array.from(rows.values()) };
+  }
+}
+
 export const listingsApi = {
+  all: (params: Omit<ListingQueryParams, "limit" | "offset">) =>
+    collectPages<Listing>((offset) => listingsApi.list({ ...params, offset, limit: 100 })),
+
   list: (params?: ListingQueryParams, signal?: AbortSignal) =>
     apiRequest<ListingListResponse>("/api/listings", {
       method: "GET",
@@ -82,6 +97,9 @@ export const matchingApi = {
 };
 
 export const ordersApi = {
+  all: (params: Omit<OrderQueryParams, "limit" | "offset">) =>
+    collectPages<Order>((offset) => ordersApi.list({ ...params, offset, limit: 100 })),
+
   create: (payload: OrderCreatePayload) =>
     apiRequest<Order, OrderCreatePayload>("/api/orders", {
       method: "POST",

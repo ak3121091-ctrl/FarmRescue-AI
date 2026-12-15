@@ -137,7 +137,7 @@ export function FarmerListingsManager({
     setUpdatingStatusId(listing.id);
 
     try {
-      await listingsApi.update(listing.id, { status: nextStatus });
+      await listingsApi.update(listing.id, { status: nextStatus, expected_updated_at: listing.updated_at });
       await onListingsChanged();
       setActionSuccess(
         `Updated "${listing.crop_name}" status to ${nextStatus}.`,
@@ -586,7 +586,7 @@ export function FarmerListingsManager({
                 {deletingListing.crop_name}
               </strong>{" "}
               ({formatNumber(deletingListing.quantity)} {deletingListing.unit})?
-              Any associated orders will also be removed.
+              Listings with order history cannot be deleted.
             </p>
             <div className="flex justify-end gap-3">
               <button

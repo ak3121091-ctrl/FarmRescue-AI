@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 from supabase import Client
 
+from app.utils.dates import market_today
 from app.core.auth import AuthenticatedUser, get_optional_current_user
 from app.core.cache import PublicTTLCache, get_public_cache
 from app.core.config import Settings, get_settings
@@ -23,6 +24,16 @@ from app.services.matching_service import (
 )
 
 router = APIRouter(prefix="/matching", tags=["AI Matching"])
+
+
+def _all_candidates(build_query):
+    """Rebuild PostgREST queries per page so range parameters never accumulate."""
+    rows = []
+    while True:
+        page = extract_rows(build_query().order("id").range(len(rows), len(rows) + 199).execute())
+        rows.extend(page)
+        if len(page) < 200:
+            return rows
 
 
 def _merge_buyer_profile(
@@ -128,20 +139,17 @@ def recommend_matches(
             )
 
         try:
-            buyers_res = (
+            buyer_profiles = _all_candidates(lambda: (
                 db.table("profiles")
                 .select(
                     "id,full_name,organization_name,buyer_type,location,latitude,"
                     "longitude,preferred_crops,typical_order_quantity,preferred_unit,max_price_per_unit"
                 )
                 .eq("role", "buyer")
-                .limit(200)
-                .execute()
-            )
+            ))
         except Exception as exc:
             raise translate_postgrest_error(exc, context="buyer profiles lookup") from exc
 
-        buyer_profiles = extract_rows(buyers_res)
         return rank_buyers_for_listing(
             listing=listing,
             buyer_profiles=buyer_profiles,
@@ -193,8 +201,10 @@ def recommend_matches(
             detail="Provide 'buyer_id' or 'buyer_preferences' when mode is 'listings_for_buyer'.",
         )
 
+    today = market_today().isoformat()
+    cache_key = f"public_listings:matching_candidates:{today}:{payload.include_expired}"
     cached_listings = (
-        cache.get("public_listings:matching_candidates")
+        cache.get(cache_key)
         if settings.public_cache_ttl_seconds > 0
         else None
     )
@@ -202,24 +212,25 @@ def recommend_matches(
         listings = cached_listings
     else:
         try:
-            listings_res = (
-                db.table("listings")
-                .select(
-                    "id,farmer_id,crop_name,quantity,unit,price_per_unit,location,"
-                    "latitude,longitude,harvest_date,expiry_date,freshness_window_days,status"
+            def candidates():
+                query = (
+                    db.table("listings")
+                    .select(
+                        "id,farmer_id,crop_name,quantity,unit,price_per_unit,location,"
+                        "latitude,longitude,harvest_date,expiry_date,freshness_window_days,status"
+                    )
+                    .eq("status", "available")
+                    .gte("quantity", 0.01)
                 )
-                .eq("status", "available")
-                .order("expiry_date", desc=False)
-                .limit(250)
-                .execute()
-            )
+                return query if payload.include_expired else query.gte("expiry_date", today)
+
+            listings = _all_candidates(candidates)
         except Exception as exc:
             raise translate_postgrest_error(exc, context="available listings lookup") from exc
 
-        listings = extract_rows(listings_res)
         if settings.public_cache_ttl_seconds > 0:
             cache.set(
-                "public_listings:matching_candidates",
+                cache_key,
                 listings,
                 settings.public_cache_ttl_seconds,
             )

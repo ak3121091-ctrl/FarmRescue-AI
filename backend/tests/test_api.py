@@ -47,7 +47,7 @@ class _InMemoryTableQuery:
         self._limit: int | None = None
         self._range: tuple[int, int] | None = None
 
-    def select(self, *_args: str) -> "_InMemoryTableQuery":
+    def select(self, *_args: str, **_kwargs: object) -> "_InMemoryTableQuery":
         self._op = "select"
         return self
 
@@ -114,6 +114,10 @@ class _InMemoryTableQuery:
                 return False
             if op == "lte" and (cell is None or float(cell) > float(val)):  # type: ignore[arg-type]
                 return False
+            if op == "gte" and col == "expiry_date":
+                if str(cell) < str(val):
+                    return False
+                continue
             if op == "gte" and (cell is None or float(cell) < float(val)):  # type: ignore[arg-type]
                 return False
         return True
@@ -170,7 +174,7 @@ class _InMemoryTableQuery:
             result = result[start : end + 1]
         elif self._limit is not None:
             result = result[: self._limit]
-        return SimpleNamespace(data=result)
+        return SimpleNamespace(data=result, count=len(matched))
 
 
 class _FakeAuthClient:
@@ -519,6 +523,12 @@ def test_listings_matching_and_orders_flow() -> None:
     listing_id = listing["id"]
     assert listing["freshness_window_days"] == 3
 
+    headers = {"Authorization": "Bearer farmer-token"}
+    for field in ("description", "quantity", "expiry_date", "status", "harvest_date"):
+        assert client.put(f"/api/listings/{listing_id}", headers=headers, json={field: None}).status_code == 422
+    for change in ({"quantity": 120}, {"quantity": 120, "expected_updated_at": "2000-01-01T00:00:00Z"}):
+        assert client.put(f"/api/listings/{listing_id}", headers=headers, json=change).status_code == 409
+
     # Update listing as owning farmer
     upd_res = client.put(
         f"/api/listings/{listing_id}",
@@ -539,6 +549,13 @@ def test_listings_matching_and_orders_flow() -> None:
     assert match_body["mode"] == "buyers_for_listing"
     assert match_body["engine_type"] == "rule_based_weighted_scoring"
     assert len(match_body["recommendations"]) == 1
+
+    # An expired lot can still have an available status before cleanup.
+    expired = dict(fake_db.store["listings"][0], id=str(uuid4()),
+                   harvest_date=(today - timedelta(days=4)).isoformat(),
+                   expiry_date=(today - timedelta(days=1)).isoformat())
+    fake_db.store["listings"].append(expired)
+    assert client.get(f"/api/listings/{expired['id']}").status_code == 401
 
     # Match listings for buyer preferences (public discovery)
     buyer_match_res = client.post(
@@ -618,13 +635,12 @@ def test_listings_matching_and_orders_flow() -> None:
     )
     assert bad_patch.status_code == 409
 
-    # Delete listing as owning farmer
+    # Completed orders must survive listing deletion attempts.
     del_res = client.delete(
         f"/api/listings/{listing_id}",
         headers={"Authorization": "Bearer farmer-token"},
     )
-    assert del_res.status_code == 200
-    assert del_res.json()["deleted"] is True
+    assert del_res.status_code == 409
 
 
 def test_postgrest_error_translation_and_safe_logging(caplog) -> None:  # type: ignore[no-untyped-def]
@@ -1227,6 +1243,13 @@ def test_notifications_ownership_mark_read_delete_and_dedupe() -> None:
     assert farmer_notifs.json()["unread_count"] == 1
     f_notif_id = farmer_notifs.json()["items"][0]["id"]
 
+    notices = fake_db.store["notifications"]
+    initial = len(notices)
+    notices.extend(dict(farmer_notifs.json()["items"][0], id=str(uuid4())) for _ in range(205))
+    page = client.get("/api/notifications", headers={"Authorization": "Bearer farmer-token"})
+    assert page.json()["unread_count"] == 206
+    del notices[initial:]
+
     # Other user cannot read/delete farmer notification -> 403
     assert client.patch(
         f"/api/notifications/{f_notif_id}/read",
@@ -1290,3 +1313,23 @@ def test_rate_limiting_and_payload_size_limit() -> None:
     # Oversized payload (>512 bytes) -> 413 (checked before route handlers)
     oversized = client.post("/api/ai/chat", json={"message": "x" * 700})
     assert oversized.status_code == 413
+
+
+def test_matching_pages_and_price_conversion() -> None:
+    from app.api.routes.matching import _all_candidates
+    from app.services.matching_service import _score_price
+
+    rows = [{"id": str(i)} for i in range(450)]
+    assert _all_candidates(lambda: _InMemoryTableQuery({"listings": rows}, "listings")) == rows
+    assert _score_price(1500, "quintal", 20, "kg") == _score_price(15, "kg", 20)
+    assert _score_price(10, "crate", 20, "kg")[0] == 50
+
+
+def test_order_precision() -> None:
+    from app.models.order import OrderCreate
+    from pydantic import ValidationError
+    import pytest
+
+    with pytest.raises(ValidationError):
+        OrderCreate(listing_id=uuid4(), buyer_id=uuid4(), quantity=1.235)
+    assert OrderCreate(listing_id=uuid4(), buyer_id=uuid4(), quantity=1.23).quantity == 1.23

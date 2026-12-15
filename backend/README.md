@@ -85,7 +85,7 @@ Edit `backend/.env` with your credentials:
 | `FRONTEND_URL` | Optional | Next.js origin for CORS (default: `http://localhost:3000`) |
 | `CORS_ORIGINS` | Optional | Comma-separated allowed origins |
 
-> **Database Setup:** Open the **Supabase SQL Editor** in your Supabase Dashboard and execute `backend/supabase_schema.sql` to create the `profiles`, `listings`, and `orders` tables, triggers, constraints, indexes, and RLS policies.
+For a new database run `backend/supabase_schema.sql` followed by numbered migrations 001 through 005 in order. See `backend/DEPLOYMENT.md` before upgrading.
 
 If Supabase is not configured, database-backed endpoints cleanly return `503 Service Unavailable` with a clear configuration message instead of faking data.
 
