@@ -27,7 +27,7 @@ An AI-powered surplus agricultural produce recovery platform connecting farmers 
 ## Local Setup
 
 ### 1. Supabase Database Setup
-Run [backend/supabase_schema.sql](backend/supabase_schema.sql) in your Supabase SQL Editor to create `profiles`, `listings`, `orders`, triggers, and Row Level Security policies.
+For a new database run `backend/supabase_schema.sql` followed by numbered migrations 001 through 005 in order. See `backend/DEPLOYMENT.md` before upgrading.
 
 If using Google OAuth, enable **Google** under `Authentication -> Providers` and add `http://localhost:3000/auth/callback` under `Authentication -> URL Configuration -> Redirect URLs`.
 

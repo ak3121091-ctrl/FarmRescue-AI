@@ -139,7 +139,7 @@ export function FarmerOrdersPanel({
         return false;
       }
       if (!query) return true;
-      const crop = listingsById[order.listing_id]?.crop_name?.toLowerCase() ?? "";
+      const crop = (order.listing_snapshot ?? listingsById[order.listing_id])?.crop_name?.toLowerCase() ?? "";
       return (
         crop.includes(query) ||
         order.id.toLowerCase().includes(query) ||
@@ -299,7 +299,7 @@ export function FarmerOrdersPanel({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((order) => {
-                  const listing = listingsById[order.listing_id];
+                  const listing = order.listing_snapshot ?? listingsById[order.listing_id];
                   return (
                     <tr key={order.id} className="hover:bg-emerald-50/30">
                       <th scope="row" className="px-5 py-4 font-normal">
@@ -352,7 +352,7 @@ export function FarmerOrdersPanel({
           {/* Mobile Cards */}
           <div className="grid gap-4 md:hidden">
             {filtered.map((order) => {
-              const listing = listingsById[order.listing_id];
+              const listing = order.listing_snapshot ?? listingsById[order.listing_id];
               return (
                 <article
                   key={order.id}
@@ -422,7 +422,7 @@ export function FarmerOrdersPanel({
                   Crop Listing
                 </p>
                 <p className="mt-0.5 text-base font-bold text-slate-900">
-                  {listingsById[selectedOrder.listing_id]?.crop_name ??
+                  {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id])?.crop_name ??
                     selectedOrder.listing_id}
                 </p>
               </div>
@@ -434,7 +434,7 @@ export function FarmerOrdersPanel({
                 <dt className="text-xs text-slate-500">Quantity</dt>
                 <dd className="mt-1 font-bold text-slate-900 tabular-nums">
                   {formatNumber(selectedOrder.quantity)}{" "}
-                  {listingsById[selectedOrder.listing_id]?.unit ?? "units"}
+                  {(selectedOrder.listing_snapshot ?? listingsById[selectedOrder.listing_id])?.unit ?? "units"}
                 </dd>
               </div>
               <div>

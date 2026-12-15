@@ -51,7 +51,7 @@ export function BuyerMarketplacePanel({
     setErrorMsg(null);
     setIsSearching(true);
     try {
-      const res = await listingsApi.list({
+      const res = await listingsApi.all({
         status: "available",
         crop_name: reset ? undefined : cropSearch.trim() || undefined,
         location: reset ? undefined : locationFilter.trim() || undefined,
@@ -66,7 +66,6 @@ export function BuyerMarketplacePanel({
           Number(minQty) > 0
             ? Number(minQty)
             : undefined,
-        limit: 100,
       });
       setServerFiltered(reset ? null : res.items);
     } catch (err) {

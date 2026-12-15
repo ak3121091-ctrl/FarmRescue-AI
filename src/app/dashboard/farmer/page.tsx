@@ -116,8 +116,8 @@ function FarmerDashboardContent() {
 
     try {
       const [listingsRes, ordersRes] = await Promise.all([
-        listingsApi.list({ farmer_id: user.id, limit: 100 }),
-        ordersApi.list({ farmer_id: user.id, limit: 100 }),
+        listingsApi.all({ farmer_id: user.id }),
+        ordersApi.all({ farmer_id: user.id }),
       ]);
       setListings(listingsRes.items);
       setOrders(ordersRes.items);
@@ -141,8 +141,8 @@ function FarmerDashboardContent() {
     void (async () => {
       try {
         const [listingsRes, ordersRes] = await Promise.all([
-          listingsApi.list({ farmer_id: user.id, limit: 100 }),
-          ordersApi.list({ farmer_id: user.id, limit: 100 }),
+          listingsApi.all({ farmer_id: user.id }),
+          ordersApi.all({ farmer_id: user.id }),
         ]);
         if (cancelled) return;
         setListings(listingsRes.items);
@@ -184,7 +184,7 @@ function FarmerDashboardContent() {
   }, [orders]);
 
   const availableListings = useMemo(
-    () => listings.filter((l) => l.status === "available"),
+    () => listings.filter((l) => l.status === "available" && l.quantity > 0 && (getDaysUntilExpiry(l.expiry_date) ?? -1) >= 0),
     [listings],
   );
 
@@ -508,12 +508,12 @@ function FarmerDashboardContent() {
                         >
                           <div>
                             <p className="text-sm font-bold text-slate-900">
-                              {listingsById[order.listing_id]?.crop_name ??
+                              {(order.listing_snapshot ?? listingsById[order.listing_id])?.crop_name ??
                                 `Order #${order.id.slice(0, 8)}`}
                             </p>
                             <p className="text-xs text-slate-500 tabular-nums">
                               {formatNumber(order.quantity)}{" "}
-                              {listingsById[order.listing_id]?.unit ?? "units"} &bull;{" "}
+                              {(order.listing_snapshot ?? listingsById[order.listing_id])?.unit ?? "units"} &bull;{" "}
                               {formatCurrency(order.total_price)} &bull; Pickup{" "}
                               {formatDate(order.pickup_date)}
                             </p>

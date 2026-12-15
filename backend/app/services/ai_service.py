@@ -13,6 +13,7 @@ from google import genai
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import Settings, get_settings
+from app.utils.dates import market_today
 from app.utils.helpers import normalize_text, parse_iso_date
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def _compute_freshness_summary(
     """Create a concise human-readable freshness phrase."""
     if expiry_date is not None:
         days_from_harvest = max(0, (expiry_date - harvest_date).days)
-        days_left = (expiry_date - date.today()).days
+        days_left = (expiry_date - market_today()).days
         if days_left >= 0:
             return (
                 f"harvested on {harvest_date.isoformat()} with a {days_from_harvest}-day "
@@ -211,7 +212,7 @@ def _build_fallback_chat_reply(
             expiry_str = item.get("expiry_date")
             urgency = ""
             if expiry_str:
-                days_left = (parse_iso_date(expiry_str) - date.today()).days
+                days_left = (parse_iso_date(expiry_str) - market_today()).days
                 urgency = f", {days_left} day(s) until expiry" if days_left >= 0 else ", expired"
             summaries.append(
                 f"• {item.get('crop_name')}: {item.get('quantity')} {item.get('unit')} "

@@ -46,17 +46,16 @@ def list_notifications(
             query = query.eq("is_read", False)
 
         list_res = (
-            query.order("created_at", desc=True)
+            query.order("created_at", desc=True).order("id")
             .range(offset, offset + limit - 1)
             .execute()
         )
 
         unread_res = (
             db.table("notifications")
-            .select("id")
+            .select("id", count="exact", head=True)
             .eq("recipient_id", recipient_str)
             .eq("is_read", False)
-            .limit(200)
             .execute()
         )
     except Exception as exc:
@@ -64,11 +63,10 @@ def list_notifications(
 
     rows = extract_rows(list_res)
     items = [NotificationResponse.model_validate(row) for row in rows]
-    unread_rows = extract_rows(unread_res)
     return NotificationListResponse(
         items=items,
         count=len(items),
-        unread_count=len(unread_rows),
+        unread_count=unread_res.count or 0,
     )
 
 

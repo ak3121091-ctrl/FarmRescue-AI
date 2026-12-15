@@ -48,18 +48,16 @@ export function getDaysUntilExpiry(expiryIso: string | null | undefined): number
   if (!y || !m || !d) {
     return null;
   }
-  const now = new Date();
-  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const expiryUtc = Date.UTC(y, m - 1, d);
-  return Math.round((expiryUtc - todayUtc) / (1000 * 60 * 60 * 24));
+  return diffDaysIso(todayIsoDate(), datePart);
 }
 
 export function todayIsoDate(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 }
 
 export function addDaysIsoDate(baseIso: string, days: number): string {

@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -41,67 +42,50 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
 
   const canSubscribe = Boolean(user && !authLoading && !needsOnboarding);
 
-  const fetchNotifications = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!user) {
-        setNotifications([]);
-        setUnreadCount(0);
-        setError(null);
-        return;
+  const [owner, setOwner] = useState<string | null>(null);
+  const activeAccount = useRef<string | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const accountId = canSubscribe ? user?.id : undefined;
+  const fetchNotifications = useCallback(async () => {
+    if (!accountId || accountId !== activeAccount.current) return;
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    try {
+      const items: NotificationItem[] = [];
+      let unread = 0;
+      for (let offset = 0; ; offset += 100) {
+        const page = await notificationsApi.list({ limit: 100, offset }, signal);
+        if (signal.aborted) return;
+        items.push(...page.items);
+        unread = page.unread_count;
+        if (page.items.length < 100) break;
       }
-
-      try {
-        const res = await notificationsApi.list({ limit: 30, offset: 0 }, signal);
-        setNotifications(res.items);
-        setUnreadCount(res.unread_count);
-        setError(null);
-      } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") {
-          return;
-        }
-        setError(getReadableApiError(err));
-      } finally {
-        setIsLoading(false);
-      }
-    },
-    [user],
-  );
+      setOwner(accountId);
+      setNotifications(items);
+      setUnreadCount(unread);
+      setError(null);
+    } catch (err) {
+      if (!signal.aborted) setError(getReadableApiError(err));
+    } finally {
+      if (!signal.aborted) setIsLoading(false);
+    }
+  }, [accountId]);
 
   const refreshNotifications = useCallback(async () => {
-    if (!canSubscribe) return;
+    if (!accountId || accountId !== activeAccount.current) return;
     setIsLoading(true);
     await fetchNotifications();
-  }, [canSubscribe, fetchNotifications]);
+  }, [accountId, fetchNotifications]);
 
   useEffect(() => {
-    if (!canSubscribe || !user) {
-      return;
-    }
-
-    const controller = new AbortController();
+    if (!canSubscribe || !user) return;
     let active = true;
-
-    void (async () => {
-      try {
-        const res = await notificationsApi.list(
-          { limit: 30, offset: 0 },
-          controller.signal,
-        );
-        if (!active) return;
-        setNotifications(res.items);
-        setUnreadCount(res.unread_count);
-        setError(null);
-      } catch (err) {
-        if (!active || (err instanceof DOMException && err.name === "AbortError")) {
-          return;
-        }
-        setError(getReadableApiError(err));
-      } finally {
-        if (active) {
-          setIsLoading(false);
-        }
-      }
-    })();
+    activeAccount.current = user.id;
+    queueMicrotask(() => {
+      if (active) void fetchNotifications();
+    });
 
     // Subscribe to Supabase Realtime for live notification delivery
     const supabase = getSupabaseBrowserClient();
@@ -134,7 +118,8 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
 
     return () => {
       active = false;
-      controller.abort();
+      activeAccount.current = null;
+      pending.current?.abort();
       window.clearInterval(intervalId);
       if (supabase && channel) {
         void supabase.removeChannel(channel);
@@ -142,44 +127,27 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     };
   }, [canSubscribe, fetchNotifications, user]);
 
+  // Reconcile with the server so duplicate events cannot decrement twice.
   const markAsRead = useCallback(async (notificationId: string) => {
-    const updated = await notificationsApi.markRead(notificationId);
-    setNotifications((prev) =>
-      prev.map((item) => (item.id === notificationId ? updated : item)),
-    );
-    setUnreadCount((prev) => Math.max(0, prev - 1));
-  }, []);
+    await notificationsApi.markRead(notificationId);
+    await fetchNotifications();
+  }, [fetchNotifications]);
 
   const markAllAsRead = useCallback(async () => {
     await notificationsApi.markAllRead();
-    const nowIso = new Date().toISOString();
-    setNotifications((prev) =>
-      prev.map((item) =>
-        item.is_read ? item : { ...item, is_read: true, read_at: nowIso },
-      ),
-    );
-    setUnreadCount(0);
-  }, []);
+    await fetchNotifications();
+  }, [fetchNotifications]);
 
-  const deleteNotification = useCallback(
-    async (notificationId: string) => {
-      const target = notifications.find((item) => item.id === notificationId);
-      await notificationsApi.remove(notificationId);
-      setNotifications((prev) =>
-        prev.filter((item) => item.id !== notificationId),
-      );
-      if (target && !target.is_read) {
-        setUnreadCount((prev) => Math.max(0, prev - 1));
-      }
-    },
-    [notifications],
-  );
+  const deleteNotification = useCallback(async (notificationId: string) => {
+    await notificationsApi.remove(notificationId);
+    await fetchNotifications();
+  }, [fetchNotifications]);
 
   const effectiveNotifications = useMemo(
-    () => (canSubscribe ? notifications : []),
-    [canSubscribe, notifications],
+    () => (owner === accountId ? notifications : []),
+    [accountId, owner, notifications],
   );
-  const effectiveUnreadCount = canSubscribe ? unreadCount : 0;
+  const effectiveUnreadCount = owner === accountId ? unreadCount : 0;
 
   const value = useMemo<NotificationContextValue>(
     () => ({

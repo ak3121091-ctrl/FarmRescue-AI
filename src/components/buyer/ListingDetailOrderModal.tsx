@@ -53,11 +53,11 @@ export function ListingDetailOrderModal({
   const parsedQty = Number(quantity);
   const estimatedTotal =
     !Number.isNaN(parsedQty) && parsedQty > 0
-      ? parsedQty * listing.price_per_unit
+      ? Math.round(Math.round(parsedQty * 100) * Math.round(listing.price_per_unit * 100) / 100) / 100
       : 0;
 
   const isOwnListing = listing.farmer_id === buyerId;
-  const isAvailable = listing.status === "available";
+  const isAvailable = listing.status === "available" && listing.expiry_date >= todayIsoDate() && listing.quantity > 0;
 
   const presetQuantities = [
     { label: "25%", value: Math.max(0.01, Number((listing.quantity * 0.25).toFixed(2))) },
@@ -213,7 +213,7 @@ export function ListingDetailOrderModal({
                 name="quantity"
                 type="number"
                 required
-                step="any"
+                step="0.01"
                 min={0.01}
                 max={listing.quantity}
                 value={quantity}
@@ -239,7 +239,7 @@ export function ListingDetailOrderModal({
                 id="order-pickup"
                 name="pickup_date"
                 type="date"
-                min={todayIsoDate()}
+                min={[todayIsoDate(), listing.harvest_date].sort()[1]}
                 max={listing.expiry_date}
                 value={pickupDate}
                 onChange={(e) => setPickupDate(e.target.value)}
